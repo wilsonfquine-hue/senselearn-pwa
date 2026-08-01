@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'senselearn-shell-v2';
-const STATIC_CACHE = 'senselearn-static-v2';
+const SHELL_CACHE = 'senselearn-code-login-v1';
+const STATIC_CACHE = 'senselearn-static-v4-code-login';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -32,34 +32,33 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
   const request = event.request;
   if (request.method !== 'GET') return;
-
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/')) return;
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
 
   if (request.mode === 'navigate') {
+    const update = fetch(request)
+      .then(response => {
+        if (response.ok) caches.open(SHELL_CACHE).then(cache => cache.put('/index.html', response.clone()));
+        return response;
+      });
+    event.waitUntil(update.catch(() => null));
     event.respondWith(
-      fetch(request)
-        .then(response => {
-          const copy = response.clone();
-          caches.open(SHELL_CACHE).then(cache => cache.put('/index.html', copy));
-          return response;
-        })
-        .catch(async () => (await caches.match('/index.html')) || caches.match('/'))
+      caches.match('/index.html')
+        .then(cached => cached || update)
+        .catch(() => caches.match('/'))
     );
     return;
   }
 
+  const update = fetch(request)
+    .then(response => {
+      if (response.ok) caches.open(STATIC_CACHE).then(cache => cache.put(request, response.clone()));
+      return response;
+    });
+  event.waitUntil(update.catch(() => null));
   event.respondWith(
-    caches.match(request).then(cached => {
-      const network = fetch(request).then(response => {
-        if (response.ok) {
-          const copy = response.clone();
-          caches.open(STATIC_CACHE).then(cache => cache.put(request, copy));
-        }
-        return response;
-      }).catch(() => cached);
-      return cached || network;
-    })
+    caches.match(request)
+      .then(cached => cached || update)
+      .catch(() => caches.match('/index.html'))
   );
 });

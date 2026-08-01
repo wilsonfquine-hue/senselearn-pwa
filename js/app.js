@@ -23,14 +23,20 @@ const state = {
   pendingSyncCount: 0,
   clientSubmissionId: '',
   installPrompt: null,
-  lastActivityRefreshAt: 0
+  lastActivityRefreshAt: 0,
+  accountsPage: 1,
+  accountsPageSize: 50,
+  accountSearchTimer: null,
+  resultsFormId: '',
+  resultsPage: 1,
+  resultsPageSize: 50
 };
 
 const app = document.getElementById('app');
 const modalRoot = document.getElementById('modalRoot');
 
-window.addEventListener('load', async () => {
-  await initializePwa();
+window.addEventListener('load', () => {
+  initializePwa();
   initializeApp();
 });
 window.addEventListener('online', handleOnline);
@@ -54,14 +60,26 @@ document.addEventListener('visibilitychange', () => {
 async function initializeApp() {
   await openOfflineDb();
   const cachedUser = getCachedIdentity();
+
   if (!state.token) {
     if (!navigator.onLine && cachedUser?.role === 'student') {
       state.user = cachedUser;
       state.offlineSession = true;
-      return renderStudentHome();
+      return renderStudentHome(null, {refresh:false});
     }
     return renderLogin();
   }
+
+  // Show cached content immediately while the session is checked in the background.
+  if (cachedUser) {
+    state.user = cachedUser;
+    if (cachedUser.role === 'student') {
+      await renderStudentHome(null, {refresh:false, quiet:true});
+    } else {
+      renderStaffShell('activities', getCachedStaffForms(), false);
+    }
+  }
+
   try {
     const bootstrap = await run('bootstrapApp', state.token);
     state.user = bootstrap.user;
@@ -70,22 +88,24 @@ async function initializeApp() {
     if (state.user.mustChangePassword) return openPasswordModal(true);
 
     if (state.user.role === 'student') {
-      const hadPending = (await getPendingSubmissionsForUser()).length > 0;
-      await syncPendingSubmissions(false);
+      syncPendingSubmissions(false); // do not block the dashboard
       if (state.pendingFormId) {
         const formId = state.pendingFormId;
         state.pendingFormId = '';
         return openStudentActivity(formId);
       }
-      return renderStudentHome(hadPending ? null : (bootstrap.forms || []));
+      return renderStudentHome(null, {refresh:true, quiet:true});
     }
-    renderStaffShell('activities', bootstrap.forms || []);
+    if (!document.getElementById('staffMain')) {
+      return renderStaffShell('activities', getCachedStaffForms(), true);
+    }
+    return loadActivities(null, true);
   } catch (error) {
     if (isNetworkError(error) && cachedUser?.role === 'student') {
       state.user = cachedUser;
       state.offlineSession = true;
       toast('Offline mode: using activities saved on this device.');
-      return renderStudentHome();
+      return renderStudentHome(null, {refresh:false});
     }
     clearSession();
     renderLogin(error.message);
@@ -131,37 +151,76 @@ function topbar() {
       </div>
       <div class="user-meta"><strong>${esc(state.user.fullName)}</strong><span>${esc(state.user.role)}</span></div>
       ${!isStandalone()?'<button class="btn secondary small install-button" onclick="installApp()">Install</button>':''}
-      ${online?'<button class="btn secondary small" onclick="openPasswordModal(false)">Password</button>':''}
+      ${online&&state.user.role!=='student'?'<button class="btn secondary small" onclick="openPasswordModal(false)">Password</button>':''}
       <button class="btn ghost small" onclick="signOut()">Log out</button>
     </div>
   </header>`;
 }
 
-function renderLogin(message = '') {
+function renderLogin(message = '', mode = 'student') {
   state.user = null;
   const cached = getCachedIdentity();
   const canContinueOffline = !navigator.onLine && cached?.role === 'student';
+  const studentMode = mode !== 'staff';
   app.innerHTML = `<div class="login-wrap">
     <section class="login-art">
       <div class="brand"><div class="brand-mark">S</div><span>SenseLearn Classroom</span></div>
       <h1>One school app.<br>Online or offline.</h1>
-      <p>Download assigned activities while connected, continue answering without internet, and synchronize automatically when the connection returns.</p>
-      <div class="feature-chips"><span>Admin control</span><span>Teacher workspaces</span><span>Offline student mode</span><span>Timer</span><span>Anti-cheating</span></div>
+      <p>Students sign in quickly using the school code and their Student ID. Teachers and administrators use their secure staff accounts.</p>
+      <div class="feature-chips"><span>Quick student login</span><span>Activity types</span><span>Offline mode</span><span>Timer</span><span>Anti-cheating</span></div>
     </section>
     <section class="login-panel">
-      <form class="login-card" onsubmit="submitLogin(event)">
-        <div class="eyebrow">Secure access</div>
-        <h2>Welcome back</h2>
-        <p class="muted">${navigator.onLine?'Use the account provided by your administrator.':'No internet connection. Online login is unavailable.'}</p>
-        ${message ? `<div class="card" style="padding:12px;color:var(--danger);background:#fff4f3">${esc(message)}</div>` : ''}
-        <div class="field"><label>Username</label><input id="loginUsername" autocomplete="username" required ${navigator.onLine?'':'disabled'}></div>
-        <div class="field"><label>Password</label><input id="loginPassword" type="password" autocomplete="current-password" required ${navigator.onLine?'':'disabled'}></div>
-        <button id="loginButton" class="btn" type="submit" ${navigator.onLine?'':'disabled'}>Log in</button>
+      <div class="login-card">
+        <div class="login-tabs">
+          <button type="button" class="login-tab ${studentMode?'active':''}" onclick="renderLogin('', 'student')">Student</button>
+          <button type="button" class="login-tab ${studentMode?'':'active'}" onclick="renderLogin('', 'staff')">Admin / Teacher</button>
+        </div>
+        ${message ? `<div class="card" style="padding:12px;color:var(--danger);background:#fff4f3;margin-top:14px">${esc(message)}</div>` : ''}
+        ${studentMode ? `<form onsubmit="submitStudentLogin(event)">
+          <div class="eyebrow" style="margin-top:18px">Student access</div>
+          <h2>Open your classroom</h2>
+          <p class="muted">Enter the school code given by your teacher and your exact Student ID.</p>
+          <div class="field"><label>School Code</label><input id="studentSchoolCode" autocomplete="one-time-code" autocapitalize="characters" required ${navigator.onLine?'':'disabled'}></div>
+          <div class="field"><label>Student ID Number</label><input id="studentIdLogin" inputmode="text" autocomplete="username" required ${navigator.onLine?'':'disabled'}></div>
+          <button id="studentLoginButton" class="btn" type="submit" ${navigator.onLine?'':'disabled'}>Log in as Student</button>
+        </form>` : `<form onsubmit="submitLogin(event)">
+          <div class="eyebrow" style="margin-top:18px">Staff access</div>
+          <h2>Administrator or Teacher</h2>
+          <p class="muted">Use your staff username and password.</p>
+          <div class="field"><label>Username</label><input id="loginUsername" autocomplete="username" required ${navigator.onLine?'':'disabled'}></div>
+          <div class="field"><label>Password</label><input id="loginPassword" type="password" autocomplete="current-password" required ${navigator.onLine?'':'disabled'}></div>
+          <button id="loginButton" class="btn" type="submit" ${navigator.onLine?'':'disabled'}>Log in</button>
+        </form>`}
         ${!isStandalone()?'<button type="button" class="btn secondary install-button" onclick="installApp()">Install SenseLearn on this phone</button>':''}
         ${canContinueOffline?`<div class="divider"></div><button type="button" class="btn secondary" onclick="continueOffline()">Continue offline as ${esc(cached.fullName)}</button><p class="muted" style="font-size:12px;text-align:center">Only activities previously downloaded on this device will appear.</p>`:''}
-      </form>
+      </div>
     </section>
   </div>`;
+}
+
+async function completeLogin(result) {
+  state.token = result.sessionToken;
+  state.user = result.user;
+  state.offlineSession = false;
+  localStorage.setItem('senselearn_token', state.token);
+  cacheIdentity(state.user);
+  if (state.user.mustChangePassword) return openPasswordModal(true);
+  routeAfterLogin();
+}
+
+async function submitStudentLogin(event) {
+  event.preventDefault();
+  const button = document.getElementById('studentLoginButton');
+  button.disabled = true;
+  button.textContent = 'Checking ID…';
+  try {
+    const result = await run('loginStudent', document.getElementById('studentSchoolCode').value, document.getElementById('studentIdLogin').value);
+    await completeLogin(result);
+  } catch (error) {
+    toast(error.message, true);
+    button.disabled = false;
+    button.textContent = 'Log in as Student';
+  }
 }
 
 async function submitLogin(event) {
@@ -171,13 +230,7 @@ async function submitLogin(event) {
   button.textContent = 'Logging in…';
   try {
     const result = await run('login', document.getElementById('loginUsername').value, document.getElementById('loginPassword').value);
-    state.token = result.sessionToken;
-    state.user = result.user;
-    state.offlineSession = false;
-    localStorage.setItem('senselearn_token', state.token);
-    cacheIdentity(state.user);
-    if (state.user.mustChangePassword) return openPasswordModal(true);
-    routeAfterLogin();
+    await completeLogin(result);
   } catch (error) {
     toast(error.message, true);
     button.disabled = false;
@@ -194,9 +247,9 @@ function routeAfterLogin() {
       state.pendingFormId = '';
       return openStudentActivity(formId);
     }
-    return renderStudentHome();
+    return renderStudentHome(null, {refresh:true});
   }
-  renderStaffShell('activities');
+  renderStaffShell('activities', getCachedStaffForms());
 }
 
 async function signOut() {
@@ -221,7 +274,7 @@ async function continueOffline() {
   if (!cached || cached.role !== 'student') return renderLogin('No saved student profile was found.');
   state.user = cached;
   state.offlineSession = true;
-  await renderStudentHome();
+  await renderStudentHome(null, {refresh:false});
 }
 
 function openPasswordModal(forced) {
@@ -268,43 +321,66 @@ function closeModal() { modalRoot.innerHTML = ''; }
 // Staff and administrator views
 // -----------------------------------------------------------------------------
 
-function renderStaffShell(section, preloadedForms = null) {
+function renderStaffShell(section, preloadedForms = null, forceRefresh = true) {
   const isAdmin = state.user.role === 'admin';
   app.innerHTML = topbar() + `<div class="staff-shell">
     <aside class="sidebar">
       <div class="side-title">${isAdmin ? 'Administrator' : 'Teacher'} panel</div>
       <button class="nav-btn ${section === 'activities' ? 'active' : ''}" onclick="showActivities()">📚 Activities</button>
-      ${isAdmin ? `<button class="nav-btn ${section === 'accounts' ? 'active' : ''}" onclick="showAccounts()">👥 Accounts</button>` : ''}
+      ${isAdmin ? `<button class="nav-btn ${section === 'accounts' ? 'active' : ''}" onclick="showAccounts()">👥 Accounts</button><button class="nav-btn ${section === 'settings' ? 'active' : ''}" onclick="showSettings()">⚙️ Settings</button>` : ''}
       <button class="nav-btn" onclick="openPasswordModal(false)">🔐 Password</button>
     </aside>
     <main id="staffMain" class="staff-main"><div class="card empty">Loading…</div></main>
   </div>`;
-  if (section === 'accounts' && isAdmin) loadAccounts(); else loadActivities(preloadedForms);
+  if (section === 'accounts' && isAdmin) loadAccounts();
+  else if (section === 'settings' && isAdmin) loadSettings();
+  else loadActivities(preloadedForms, forceRefresh);
 }
 
 function showActivities() { renderStaffShell('activities'); }
 function showAccounts() { renderStaffShell('accounts'); }
+function showSettings() { renderStaffShell('settings'); }
 
-async function loadActivities(preloadedForms = null) {
+async function loadActivities(preloadedForms = null, forceRefresh = true) {
   const main = document.getElementById('staffMain');
+  if (!main) return;
+
+  const cached = Array.isArray(preloadedForms) && preloadedForms.length
+    ? preloadedForms
+    : getCachedStaffForms();
+  if (cached.length) renderActivitiesView(cached, navigator.onLine && forceRefresh);
+  else main.innerHTML = '<div class="card empty">Loading activities…</div>';
+
+  if (!navigator.onLine || !forceRefresh) return;
   try {
-    state.forms = Array.isArray(preloadedForms) ? preloadedForms : await run('listForms', state.token);
-    const published = state.forms.filter(f => f.status === 'published').length;
-    const totalResponses = state.forms.reduce((sum, f) => sum + Number(f.responseCount || 0), 0);
-    const averages = state.forms.filter(f => f.averagePercentage !== null).map(f => f.averagePercentage);
-    const overall = averages.length ? Math.round(averages.reduce((a,b) => a+b, 0) / averages.length) : '—';
-    main.innerHTML = `<div class="section-head">
-      <div><div class="eyebrow">${state.user.role === 'admin' ? 'All teachers and activities' : 'Your workspace'}</div><h1>Learning activities</h1></div>
-      <button class="btn" onclick="newActivity()">+ Create activity</button>
-    </div>
-    <div class="stats-grid">
-      <div class="stat"><strong>${state.forms.length}</strong><span>Total activities</span></div>
-      <div class="stat"><strong>${published}</strong><span>Published</span></div>
-      <div class="stat"><strong>${totalResponses}</strong><span>Responses</span></div>
-      <div class="stat"><strong>${overall}${overall === '—' ? '' : '%'}</strong><span>Average performance</span></div>
-    </div>
-    <div class="activity-list">${state.forms.length ? state.forms.map(activityRow).join('') : '<div class="card empty">No activities yet. Create your first activity.</div>'}</div>`;
-  } catch (error) { handleSessionError(error); }
+    const fresh = await run('listForms', state.token);
+    cacheStaffForms(fresh);
+    renderActivitiesView(fresh, false);
+  } catch (error) {
+    if (!cached.length) handleSessionError(error);
+    else toast('Could not refresh activities. Showing the saved dashboard.', true);
+  }
+}
+
+function renderActivitiesView(forms, refreshing) {
+  const main = document.getElementById('staffMain');
+  if (!main) return;
+  state.forms = Array.isArray(forms) ? forms : [];
+  const published = state.forms.filter(f => f.status === 'published').length;
+  const totalResponses = state.forms.reduce((sum, f) => sum + Number(f.responseCount || 0), 0);
+  const averages = state.forms.filter(f => f.averagePercentage !== null).map(f => f.averagePercentage);
+  const overall = averages.length ? Math.round(averages.reduce((a,b) => a+b, 0) / averages.length) : '—';
+  main.innerHTML = `<div class="section-head">
+    <div><div class="eyebrow">${state.user.role === 'admin' ? 'All teachers and activities' : 'Your workspace'}</div><h1>Learning activities</h1>${refreshing?'<div class="refresh-note">Updating in the background…</div>':''}</div>
+    <button class="btn" onclick="newActivity()">+ Create activity</button>
+  </div>
+  <div class="stats-grid">
+    <div class="stat"><strong>${state.forms.length}</strong><span>Total activities</span></div>
+    <div class="stat"><strong>${published}</strong><span>Published</span></div>
+    <div class="stat"><strong>${totalResponses}</strong><span>Responses</span></div>
+    <div class="stat"><strong>${overall}${overall === '—' ? '' : '%'}</strong><span>Average performance</span></div>
+  </div>
+  <div class="activity-list">${state.forms.length ? state.forms.map(activityRow).join('') : '<div class="card empty">No activities yet. Create your first activity.</div>'}</div>`;
 }
 
 function activityRow(form) {
@@ -314,7 +390,7 @@ function activityRow(form) {
     <div class="mini-cover accent-${esc(form.accent)}">${esc(form.icon)}</div>
     <div>
       <h3>${esc(form.title)}</h3>
-      <div class="toolbar"><span class="status ${esc(form.status)}">${esc(form.status)}</span>${owner}${sections}<span class="chip">${form.responseCount} responses</span>${form.timeLimitMinutes ? `<span class="chip">⏱ ${form.timeLimitMinutes} min</span>` : ''}${form.antiCheatEnabled ? '<span class="chip">🛡 Anti-cheat</span>' : ''}</div>
+      <div class="toolbar"><span class="status ${esc(form.status)}">${esc(form.status)}</span><span class="chip">${esc(activityTypeLabel(form.activityType))}</span>${owner}${sections}<span class="chip">${form.responseCount} responses</span>${form.timeLimitMinutes ? `<span class="chip">⏱ ${form.timeLimitMinutes} min</span>` : ''}${form.antiCheatEnabled ? '<span class="chip">🛡 Anti-cheat</span>' : ''}</div>
       <div class="muted" style="font-size:12px;margin-top:7px">Updated ${esc(form.updatedAt || '—')}</div>
     </div>
     <div class="activity-actions">
@@ -327,47 +403,82 @@ function activityRow(form) {
   </div>`;
 }
 
-async function loadAccounts() {
+async function loadSettings() {
   const main = document.getElementById('staffMain');
+  if (!main) return;
+  main.innerHTML = '<div class="card empty">Loading settings…</div>';
   try {
-    state.users = await run('listUsers', state.token);
-    const admins = state.users.filter(u => u.role === 'admin').length;
-    const teachers = state.users.filter(u => u.role === 'teacher').length;
-    const students = state.users.filter(u => u.role === 'student').length;
-    const active = state.users.filter(u => u.status === 'active').length;
+    const settings = await run('getAdminSettings', state.token);
+    main.innerHTML = `<div class="section-head"><div><div class="eyebrow">Administrator settings</div><h1>Student login</h1></div></div>
+      <form class="card" onsubmit="saveSchoolCodeSetting(event)" style="max-width:650px">
+        <h2>School Code</h2>
+        <p class="muted">All students use this code together with their own Student ID. Use 4–20 letters, numbers, or hyphens.</p>
+        <div class="field"><label>Current School Code</label><input id="schoolCodeSetting" value="${attr(settings.schoolCode || '')}" autocapitalize="characters" required></div>
+        <div class="install-tip"><b>Student login format:</b><br>School Code + Student ID Number</div>
+        <button id="saveSchoolCodeButton" class="btn" type="submit">Save School Code</button>
+      </form>`;
+  } catch (error) { handleSessionError(error); }
+}
+
+async function saveSchoolCodeSetting(event) {
+  event.preventDefault();
+  const button = document.getElementById('saveSchoolCodeButton');
+  button.disabled = true;
+  try {
+    const result = await run('saveSchoolCode', state.token, document.getElementById('schoolCodeSetting').value);
+    document.getElementById('schoolCodeSetting').value = result.schoolCode;
+    toast('School code updated. Give the new code to your students.');
+  } catch (error) {
+    handleSessionError(error);
+    button.disabled = false;
+  }
+}
+
+async function loadAccounts(page = 1) {
+  const main = document.getElementById('staffMain');
+  if (!main) return;
+  state.accountsPage = Math.max(1, Number(page || 1));
+  const existingQuery = document.getElementById('accountSearch')?.value || '';
+  if (!state.users.length) main.innerHTML = '<div class="card empty">Loading accounts…</div>';
+  try {
+    const data = await run('listUsersPage', state.token, state.accountsPage, state.accountsPageSize, existingQuery, '', '');
+    state.users = data.users || [];
+    state.accountsPage = data.page;
+    const s = data.summary || {};
     main.innerHTML = `<div class="section-head">
       <div><div class="eyebrow">Administrator control</div><h1>User accounts</h1></div>
       <button class="btn" onclick="openAccountEditor()">+ Add account</button>
     </div>
     <div class="stats-grid">
-      <div class="stat"><strong>${admins}</strong><span>Administrators</span></div>
-      <div class="stat"><strong>${teachers}</strong><span>Teachers</span></div>
-      <div class="stat"><strong>${students}</strong><span>Students</span></div>
-      <div class="stat"><strong>${active}</strong><span>Active accounts</span></div>
+      <div class="stat"><strong>${s.admins||0}</strong><span>Administrators</span></div>
+      <div class="stat"><strong>${s.teachers||0}</strong><span>Teachers</span></div>
+      <div class="stat"><strong>${s.students||0}</strong><span>Students</span></div>
+      <div class="stat"><strong>${s.active||0}</strong><span>Active accounts</span></div>
     </div>
-    <div class="card" style="padding:14px"><div class="field"><label>Search accounts</label><input id="accountSearch" placeholder="Name, username, Student ID, section" oninput="filterAccountRows()"></div></div>
-    <div id="accountList" class="account-list">${state.users.map(accountRow).join('')}</div>`;
+    <div class="card" style="padding:14px"><div class="field"><label>Search accounts</label><input id="accountSearch" value="${attr(existingQuery)}" placeholder="Name, username, Student ID, section" oninput="scheduleAccountSearch()"></div></div>
+    <div id="accountList" class="account-list">${state.users.length ? state.users.map(accountRow).join('') : '<div class="card empty">No accounts matched your search.</div>'}</div>
+    ${paginationControls(data.page, data.totalPages, 'goAccountsPage', data.total)} `;
   } catch (error) { handleSessionError(error); }
 }
 
+function scheduleAccountSearch() {
+  clearTimeout(state.accountSearchTimer);
+  state.accountSearchTimer = setTimeout(() => loadAccounts(1), 350);
+}
+
+function goAccountsPage(page) { loadAccounts(page); }
+
 function accountRow(user) {
-  return `<div class="account-row" data-search="${attr([user.fullName,user.username,user.studentId,user.section,user.role].join(' ').toLowerCase())}">
-    <div><h3>${esc(user.fullName)}</h3><div class="muted">@${esc(user.username)}${user.studentId ? ` · ID ${esc(user.studentId)}` : ''}${user.section ? ` · ${esc(user.section)}` : ''}</div></div>
+  return `<div class="account-row">
+    <div><h3>${esc(user.fullName)}</h3><div class="muted">${user.role==='student' ? `ID ${esc(user.studentId)}${user.section ? ` · ${esc(user.section)}` : ''}` : `@${esc(user.username)}`}</div></div>
     <div><span class="role ${esc(user.role)}">${esc(user.role)}</span></div>
     <div><span class="status ${esc(user.status)}">${esc(user.status)}</span><div class="muted" style="font-size:11px;margin-top:6px">Last login: ${esc(user.lastLogin || 'Never')}</div></div>
     <div class="account-actions">
       <button class="btn secondary small" onclick="openAccountEditor('${attr(user.userId)}')">Edit</button>
-      <button class="btn secondary small" onclick="resetAccountPassword('${attr(user.userId)}','${attr(user.fullName)}')">Reset password</button>
+      ${user.role!=='student'?`<button class="btn secondary small" onclick="resetAccountPassword('${attr(user.userId)}','${attr(user.fullName)}')">Reset password</button>`:''}
       <button class="btn ${user.status === 'active' ? 'danger' : 'good'} small" onclick="toggleAccountStatus('${attr(user.userId)}','${user.status === 'active' ? 'inactive' : 'active'}')">${user.status === 'active' ? 'Deactivate' : 'Activate'}</button>
     </div>
   </div>`;
-}
-
-function filterAccountRows() {
-  const query = document.getElementById('accountSearch').value.trim().toLowerCase();
-  document.querySelectorAll('#accountList .account-row').forEach(row => {
-    row.classList.toggle('hidden', query && !row.dataset.search.includes(query));
-  });
 }
 
 function openAccountEditor(userId = '') {
@@ -376,18 +487,21 @@ function openAccountEditor(userId = '') {
     <div class="eyebrow">Administrator</div><h2>${user ? 'Edit account' : 'Create account'}</h2>
     <div class="row2">
       <div class="field"><label>Full name</label><input id="accountFullName" value="${attr(user ? user.fullName : '')}" required></div>
-      <div class="field"><label>Username</label><input id="accountUsername" value="${attr(user ? user.username : '')}" required></div>
+      <div class="field"><label>Role</label><select id="accountRole" onchange="toggleStudentFields()"><option value="admin" ${user && user.role === 'admin' ? 'selected' : ''}>Administrator</option><option value="teacher" ${user && user.role === 'teacher' ? 'selected' : ''}>Teacher</option><option value="student" ${!user || user.role === 'student' ? 'selected' : ''}>Student</option></select></div>
     </div>
     <div class="row2" style="margin-top:13px">
-      <div class="field"><label>Role</label><select id="accountRole" onchange="toggleStudentFields()"><option value="admin" ${user && user.role === 'admin' ? 'selected' : ''}>Administrator</option><option value="teacher" ${user && user.role === 'teacher' ? 'selected' : ''}>Teacher</option><option value="student" ${!user || user.role === 'student' ? 'selected' : ''}>Student</option></select></div>
+      <div id="staffUsernameField" class="field"><label>Username</label><input id="accountUsername" value="${attr(user && user.role!=='student' ? user.username : '')}"></div>
       <div class="field"><label>Status</label><select id="accountStatus"><option value="active" ${!user || user.status === 'active' ? 'selected' : ''}>Active</option><option value="inactive" ${user && user.status === 'inactive' ? 'selected' : ''}>Inactive</option></select></div>
     </div>
     <div id="studentFields" class="row2" style="margin-top:13px">
       <div class="field"><label>Student ID</label><input id="accountStudentId" value="${attr(user ? user.studentId : '')}"></div>
       <div class="field"><label>Section</label><input id="accountSection" value="${attr(user ? user.section : '')}" placeholder="Example: Grade 10-Rizal"></div>
     </div>
-    <div class="field" style="margin-top:13px"><label>${user ? 'New password (leave blank to keep current)' : 'Temporary password'}</label><input id="accountPassword" type="password" minlength="8" ${user ? '' : 'required'}></div>
-    <label class="switchline" style="margin-top:13px"><input id="accountMustChange" type="checkbox" checked> Require password change at next login</label>
+    <div id="staffPasswordFields">
+      <div class="field" style="margin-top:13px"><label>${user ? 'New password (leave blank to keep current)' : 'Temporary password'}</label><input id="accountPassword" type="password" minlength="8"></div>
+      <label class="switchline" style="margin-top:13px"><input id="accountMustChange" type="checkbox" checked> Require password change at next login</label>
+    </div>
+    <div id="studentLoginNote" class="install-tip hidden"><b>No student password is needed.</b><br>The student will use the School Code and Student ID Number.</div>
     <div class="modal-actions"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button id="saveAccountButton" class="btn" type="submit">Save account</button></div>
   </form></div>`;
   toggleStudentFields();
@@ -395,7 +509,15 @@ function openAccountEditor(userId = '') {
 
 function toggleStudentFields() {
   const role = document.getElementById('accountRole')?.value;
-  document.getElementById('studentFields')?.classList.toggle('hidden', role !== 'student');
+  const isStudent = role === 'student';
+  document.getElementById('studentFields')?.classList.toggle('hidden', !isStudent);
+  document.getElementById('staffUsernameField')?.classList.toggle('hidden', isStudent);
+  document.getElementById('staffPasswordFields')?.classList.toggle('hidden', isStudent);
+  document.getElementById('studentLoginNote')?.classList.toggle('hidden', !isStudent);
+  const username = document.getElementById('accountUsername');
+  const password = document.getElementById('accountPassword');
+  if (username) username.required = !isStudent;
+  if (password) password.required = !isStudent && !document.querySelector('.modal h2')?.textContent.startsWith('Edit');
 }
 
 async function saveAccount(event, userId) {
@@ -406,19 +528,19 @@ async function saveAccount(event, userId) {
   const payload = {
     userId,
     fullName: document.getElementById('accountFullName').value,
-    username: document.getElementById('accountUsername').value,
+    username: role === 'student' ? '' : document.getElementById('accountUsername').value,
     role,
     status: document.getElementById('accountStatus').value,
     studentId: role === 'student' ? document.getElementById('accountStudentId').value : '',
     section: role === 'student' ? document.getElementById('accountSection').value : '',
-    password: document.getElementById('accountPassword').value,
-    mustChangePassword: document.getElementById('accountMustChange').checked
+    password: role === 'student' ? '' : document.getElementById('accountPassword').value,
+    mustChangePassword: role === 'student' ? false : document.getElementById('accountMustChange').checked
   };
   try {
     await run('saveUser', state.token, payload);
     closeModal();
     toast(userId ? 'Account updated.' : 'Account created.');
-    loadAccounts();
+    loadAccounts(state.accountsPage);
   } catch (error) {
     toast(error.message, true);
     button.disabled = false;
@@ -431,7 +553,7 @@ async function resetAccountPassword(userId, name) {
   try {
     await run('resetUserPassword', state.token, userId, password);
     toast('Temporary password saved. The account must change it at next login.');
-    loadAccounts();
+    loadAccounts(state.accountsPage);
   } catch (error) { toast(error.message, true); }
 }
 
@@ -440,7 +562,7 @@ async function toggleAccountStatus(userId, status) {
   try {
     await run('setUserStatus', state.token, userId, status);
     toast(`Account ${status === 'active' ? 'activated' : 'deactivated'}.`);
-    loadAccounts();
+    loadAccounts(state.accountsPage);
   } catch (error) { toast(error.message, true); }
 }
 
@@ -456,7 +578,7 @@ async function newActivity() {
   state.users = owners.length ? owners : state.users;
   state.currentForm = {
     formId:'', title:'', description:'', subject:'General', estimatedMinutes:10,
-    accent:'violet', icon:'📘', isQuiz:true, status:'draft', limitOneResponse:true,
+    accent:'violet', icon:'📘', activityType:'quiz', isQuiz:true, status:'draft', limitOneResponse:true,
     showScore:true, timeLimitMinutes:0, antiCheatEnabled:false, maxViolations:3,
     requireFullscreen:false, ownerUserId:state.user.userId, targetSections:'',
     questions:[{questionId:'',type:'multiple_choice',question:'',required:true,options:['Option 1','Option 2'],answer:'',points:1}]
@@ -484,7 +606,7 @@ function renderActivityEditor() {
     <div class="editor-grid">
       <main>
         <div class="card">
-          <div class="row2"><div class="field"><label>Title</label><input id="activityTitle" value="${attr(f.title)}" placeholder="Activity title"></div><div class="field"><label>Subject</label><input id="activitySubject" value="${attr(f.subject)}"></div></div>
+          <div class="row3"><div class="field"><label>Title</label><input id="activityTitle" value="${attr(f.title)}" placeholder="Activity title"></div><div class="field"><label>Subject</label><input id="activitySubject" value="${attr(f.subject)}"></div><div class="field"><label>Activity type</label><select id="activityType" onchange="activityTypeChanged()">${activityTypeOptions(f.activityType || (f.isQuiz?'quiz':'activity'))}</select></div></div>
           <div class="field" style="margin-top:13px"><label>Description</label><textarea id="activityDescription">${esc(f.description)}</textarea></div>
           <div class="row4" style="margin-top:13px"><div class="field"><label>Icon</label><input id="activityIcon" value="${attr(f.icon)}"></div><div class="field"><label>Accent</label><select id="activityAccent">${['violet','blue','green','orange','pink','teal'].map(v=>`<option value="${v}" ${v===f.accent?'selected':''}>${capitalize(v)}</option>`).join('')}</select></div><div class="field"><label>Estimated minutes</label><input id="estimatedMinutes" type="number" min="1" value="${Number(f.estimatedMinutes||10)}"></div><div class="field"><label>Time limit (0 = none)</label><input id="timeLimitMinutes" type="number" min="0" value="${Number(f.timeLimitMinutes||0)}"></div></div>
           <div class="row2" style="margin-top:13px"><div class="field"><label>Assigned sections</label><input id="targetSections" value="${attr(f.targetSections||'')}" placeholder="Leave blank for all; or Grade 10-Rizal, Grade 10-Bonifacio"></div>${state.user.role === 'admin' ? `<div class="field"><label>Activity owner</label><select id="ownerUserId">${owners.map(u=>`<option value="${attr(u.userId)}" ${String(u.userId)===String(f.ownerUserId)?'selected':''}>${esc(u.fullName)} (${esc(u.role)})</option>`).join('')}</select></div>` : '<div></div>'}</div>
@@ -494,7 +616,7 @@ function renderActivityEditor() {
       </main>
       <aside class="sticky-panel">
         <div class="card"><h3>Activity settings</h3>
-          <label class="switchline"><input id="isQuiz" type="checkbox" ${f.isQuiz?'checked':''} onchange="refreshQuestionScoring()"> Quiz with answer key</label>
+          <label class="switchline"><input id="isQuiz" type="checkbox" ${f.isQuiz?'checked':''} onchange="refreshQuestionScoring()"> Enable answer key and automatic scoring</label>
           <label class="switchline" style="margin-top:12px"><input id="limitOne" type="checkbox" ${f.limitOneResponse?'checked':''}> One response per student</label>
           <label class="switchline" style="margin-top:12px"><input id="showScore" type="checkbox" ${f.showScore?'checked':''}> Show score after submission</label>
           <div class="divider"></div><h3>Anti-cheating</h3>
@@ -509,6 +631,30 @@ function renderActivityEditor() {
     </div>
   </div>`;
   f.questions.forEach(addQuestion);
+}
+
+function activityTypeOptions(selected) {
+  const options = [
+    ['quiz','Quiz'],
+    ['assignment','Assignment'],
+    ['summative','Summative'],
+    ['activity','Activity'],
+    ['exam','Exam']
+  ];
+  return options.map(([value,label])=>`<option value="${value}" ${value===selected?'selected':''}>${label}</option>`).join('');
+}
+
+function activityTypeChanged() {
+  const type = document.getElementById('activityType')?.value || 'activity';
+  const scored = ['quiz','summative','exam'].includes(type);
+  const scoring = document.getElementById('isQuiz');
+  if (scoring) scoring.checked = scored;
+  refreshQuestionScoring();
+}
+
+function activityTypeLabel(value) {
+  const labels = {quiz:'Quiz',assignment:'Assignment',summative:'Summative',activity:'Activity',exam:'Exam'};
+  return labels[value] || 'Activity';
 }
 
 function addQuestion(data = {}) {
@@ -611,7 +757,7 @@ async function saveCurrentActivity(status) {
     formId:state.currentForm.formId||'', title:document.getElementById('activityTitle').value.trim(),
     description:document.getElementById('activityDescription').value.trim(), subject:document.getElementById('activitySubject').value.trim(),
     estimatedMinutes:Number(document.getElementById('estimatedMinutes').value||10), accent:document.getElementById('activityAccent').value,
-    icon:document.getElementById('activityIcon').value.trim()||'📘', isQuiz:document.getElementById('isQuiz').checked,
+    icon:document.getElementById('activityIcon').value.trim()||'📘', activityType:document.getElementById('activityType').value, isQuiz:document.getElementById('isQuiz').checked,
     status, limitOneResponse:document.getElementById('limitOne').checked, showScore:document.getElementById('showScore').checked,
     timeLimitMinutes:Number(document.getElementById('timeLimitMinutes').value||0), antiCheatEnabled:document.getElementById('antiCheatEnabled').checked,
     maxViolations:Number(document.getElementById('maxViolations').value||3), requireFullscreen:document.getElementById('requireFullscreen').checked,
@@ -643,72 +789,87 @@ async function copyShareLink(formId) {
   catch (error) { prompt('Copy this student link:', shareUrl(formId)); }
 }
 
-async function viewResults(formId) {
+async function viewResults(formId, page = 1) {
+  state.resultsFormId = formId;
+  state.resultsPage = Math.max(1, Number(page || 1));
+  const query = document.getElementById('resultsSearch')?.value || '';
   app.innerHTML = topbar() + '<div class="page"><div class="card empty">Loading results…</div></div>';
   try {
-    const data = await run('getResponses', state.token, formId);
+    const data = await run('getResponsesPage', state.token, formId, state.resultsPage, state.resultsPageSize, query);
     const qmap = {}; data.form.questions.forEach(q=>qmap[q.questionId]=q.question);
     const s = data.summary;
     app.innerHTML = topbar() + `<div class="page">
       <div class="section-head"><div><div class="eyebrow">Results</div><h1>${esc(data.form.title)}</h1><div class="muted">Owner: ${esc(data.form.ownerName)} · Sections: ${esc(data.form.targetSections||'All')}</div></div><button class="btn secondary" onclick="showActivities()">Back</button></div>
       <div class="stats-grid"><div class="stat"><strong>${s.responseCount}</strong><span>Responses</span></div><div class="stat"><strong>${s.averagePercentage===null?'—':s.averagePercentage+'%'}</strong><span>Class average</span></div><div class="stat"><strong>${s.highestPercentage===null?'—':s.highestPercentage+'%'}</strong><span>Highest</span></div><div class="stat"><strong>${formatDuration(s.averageDurationSeconds)}</strong><span>Average time</span></div></div>
-      <div class="card table-wrap"><table class="data-table"><thead><tr><th>Date</th><th>Student</th><th>Score</th><th>Time</th><th>Security</th><th>Answers</th></tr></thead><tbody>${data.responses.length ? data.responses.map(r=>`<tr><td>${esc(r.timestamp)}</td><td><b>${esc(r.studentName)}</b><br><span class="muted">${esc(r.studentId)} · ${esc(r.section)}</span></td><td>${data.form.isQuiz?`${r.score}/${r.totalPoints}<br><b>${r.percentage}%</b>`:'—'}${r.autoSubmitted?'<br><span class="auto-badge">AUTO-SUBMITTED</span>':''}</td><td>${formatDuration(r.durationSeconds)}${r.offlineMode?'<br><span class="auto-badge" style="background:#fff0d8;color:#995007">OFFLINE SYNC</span>':''}</td><td><b>${r.violationCount} violation${r.violationCount===1?'':'s'}</b><br><span class="muted">${esc(formatSubmissionReason(r.submissionReason))}</span>${r.violations.length?`<details style="margin-top:7px"><summary>View details</summary>${r.violations.map(v=>`<div class="violation-detail">• ${esc(v.type)}${v.detail?' ('+esc(v.detail)+')':''} — Q${esc(v.question)}</div>`).join('')}</details>`:''}</td><td>${Object.entries(r.answers).map(([id,a])=>`<div style="margin-bottom:7px"><b>${esc(qmap[id]||id)}:</b> ${esc(Array.isArray(a)?a.join(', '):a)}</div>`).join('')}</td></tr>`).join('') : '<tr><td colspan="6" class="empty">No responses yet.</td></tr>'}</tbody></table></div>
+      <form class="card toolbar" style="padding:14px" onsubmit="event.preventDefault();viewResults('${attr(formId)}',1)"><div class="field" style="flex:1;min-width:220px"><label>Search this activity</label><input id="resultsSearch" value="${attr(query)}" placeholder="Student name, ID, or section"></div><button class="btn secondary" type="submit">Search</button></form>
+      <div class="card table-wrap"><table class="data-table"><thead><tr><th>Date</th><th>Student</th><th>Score</th><th>Time</th><th>Security</th><th>Answers</th></tr></thead><tbody>${data.responses.length ? data.responses.map(r=>`<tr><td>${esc(r.timestamp)}</td><td><b>${esc(r.studentName)}</b><br><span class="muted">${esc(r.studentId)} · ${esc(r.section)}</span></td><td>${data.form.isQuiz?`${r.score}/${r.totalPoints}<br><b>${r.percentage}%</b>`:'—'}${r.autoSubmitted?'<br><span class="auto-badge">AUTO-SUBMITTED</span>':''}</td><td>${formatDuration(r.durationSeconds)}${r.offlineMode?'<br><span class="auto-badge" style="background:#fff0d8;color:#995007">OFFLINE SYNC</span>':''}</td><td><b>${r.violationCount} violation${r.violationCount===1?'':'s'}</b><br><span class="muted">${esc(formatSubmissionReason(r.submissionReason))}</span>${r.violations.length?`<details style="margin-top:7px"><summary>View details</summary>${r.violations.map(v=>`<div class="violation-detail">• ${esc(v.type)}${v.detail?' ('+esc(v.detail)+')':''} — Q${esc(v.question)}</div>`).join('')}</details>`:''}</td><td>${Object.entries(r.answers).map(([id,a])=>`<div style="margin-bottom:7px"><b>${esc(qmap[id]||id)}:</b> ${esc(Array.isArray(a)?a.join(', '):a)}</div>`).join('')}</td></tr>`).join('') : '<tr><td colspan="6" class="empty">No responses matched.</td></tr>'}</tbody></table></div>
+      ${paginationControls(data.page, data.totalPages, 'goResultsPage', data.total)}
     </div>`;
   } catch (error) { handleSessionError(error); }
 }
+
+function goResultsPage(page) { viewResults(state.resultsFormId, page); }
 
 // -----------------------------------------------------------------------------
 // Student dashboard and activity player
 // -----------------------------------------------------------------------------
 
-async function renderStudentHome(preloadedForms = null) {
+async function renderStudentHome(preloadedForms = null, options = {}) {
   resetExamSession();
-  app.innerHTML = topbar() + '<div class="page"><div class="card empty">Loading your activities…</div></div>';
+  const shouldRefresh = options.refresh !== false && navigator.onLine && !state.offlineSession;
+  let cachedForms = Array.isArray(preloadedForms) ? preloadedForms : await getCachedFormSummaries();
+
+  if (Array.isArray(preloadedForms)) await cacheFormSummaries(preloadedForms);
+  if (cachedForms && cachedForms.length) {
+    await renderStudentDashboard(cachedForms, shouldRefresh);
+  } else {
+    app.innerHTML = topbar() + '<div class="page"><div class="card empty">Loading your activities…</div></div>';
+  }
+
+  if (!shouldRefresh) {
+    if (!cachedForms?.length) await renderStudentDashboard(cachedForms || [], false);
+    return;
+  }
+
   try {
-    let forms;
-    if (Array.isArray(preloadedForms)) {
-      forms = preloadedForms;
-      await cacheFormSummaries(forms);
-    } else if (navigator.onLine && !state.offlineSession) {
-      forms = await run('listPublishedForms', state.token);
-      await cacheFormSummaries(forms);
-    } else {
-      forms = await getCachedFormSummaries();
-    }
+    const fresh = await run('listPublishedForms', state.token);
+    await cacheFormSummaries(fresh);
+    await renderStudentDashboard(fresh, false);
+  } catch (error) {
+    if (!cachedForms?.length) handleSessionError(error);
+    else if (!options.quiet) toast('Could not check new activities. Showing saved data.', true);
+  }
+}
 
-    const packages = await getOfflinePackagesForUser();
-    const packageMap = Object.fromEntries(packages.filter(p=>Number(p.expiresAt||0)>Date.now()).map(p=>[p.formId,p]));
-    const queued = await getPendingSubmissionsForUser();
-    const pendingMap = Object.fromEntries(queued.map(q=>[q.formId,q]));
-    state.pendingSyncCount = queued.length;
-    const seenVersions = getSeenActivityVersions();
-    state.forms = (forms || []).map(f=>({
-      ...f,
-      offlineReady:Boolean(packageMap[f.formId]),
-      offlineExpiresAt:packageMap[f.formId]?.expiresAt||null,
-      pendingSync:Boolean(pendingMap[f.formId]),
-      isNew: !f.completed && Number(f.updatedAtMs || 0) > Number(seenVersions[f.formId] || 0)
-    }));
-    if (navigator.onLine && !state.offlineSession) {
-      state.lastActivityRefreshAt = Date.now();
-      localStorage.setItem(activityCheckKey(), String(state.lastActivityRefreshAt));
-    }
+async function renderStudentDashboard(forms, refreshing) {
+  const packages = await getOfflinePackagesForUser();
+  const packageMap = Object.fromEntries(packages.filter(p=>Number(p.expiresAt||0)>Date.now()).map(p=>[p.formId,p]));
+  const queued = await getPendingSubmissionsForUser();
+  const pendingMap = Object.fromEntries(queued.map(q=>[q.formId,q]));
+  state.pendingSyncCount = queued.length;
+  const seenVersions = getSeenActivityVersions();
+  state.forms = (forms || []).map(f=>({
+    ...f,
+    offlineReady:Boolean(packageMap[f.formId]),
+    offlineExpiresAt:packageMap[f.formId]?.expiresAt||null,
+    pendingSync:Boolean(pendingMap[f.formId]),
+    isNew: !f.completed && Number(f.updatedAtMs || 0) > Number(seenVersions[f.formId] || 0)
+  }));
+  if (!refreshing && navigator.onLine && !state.offlineSession) {
+    state.lastActivityRefreshAt = Date.now();
+    localStorage.setItem(activityCheckKey(), String(state.lastActivityRefreshAt));
+  }
 
-    const completed = state.forms.filter(f=>f.completed||f.pendingSync).length;
-    const newCount = state.forms.filter(f=>f.isNew).length;
-    const offlineBanner = navigator.onLine && !state.offlineSession ? '' : `<div class="offline-banner"><b>Offline mode is active.</b> You can open only activities marked <b>Offline ready</b>. Finished work will remain on this device until it synchronizes.</div>`;
-    app.innerHTML = topbar() + `<div class="page">
-      ${offlineBanner}
-      <div class="profile-banner"><div><div class="eyebrow" style="color:#cfc8ff">Student dashboard</div><h1>Hello, ${esc(firstName(state.user.fullName))}!</h1><p>${esc(state.user.fullName)} · ID ${esc(state.user.studentId)} · ${esc(state.user.section)}</p></div><div class="avatar">🎓</div></div>
-      <div class="section-head"><div><div class="eyebrow">Assigned to your section</div><h2>Learning activities</h2><div class="last-check">Last checked: ${esc(lastCheckedText())}</div></div><div class="toolbar">${newCount?`<div class="new-badge">${newCount} NEW</div>`:''}<div class="chip">${completed}/${state.forms.length} completed or queued</div>${navigator.onLine&&!state.offlineSession?'<button class="btn secondary small" onclick="checkNewActivities()">↻ Check new</button>':''}${state.pendingSyncCount&&navigator.onLine?`<button class="btn secondary small" onclick="syncPendingSubmissions(true)">Sync ${state.pendingSyncCount}</button>`:''}</div></div>
-      <div class="course-grid">${state.forms.length ? state.forms.map(courseCard).join('') : '<div class="card empty" style="grid-column:1/-1">No saved or published activities are available for your section.</div>'}</div>
-    </div>`;
-    updateNetworkUI();
-    if (state.pendingFormId) {
-      const id = state.pendingFormId; state.pendingFormId = '';
-      openStudentActivity(id);
-    }
-  } catch (error) { handleSessionError(error); }
+  const completed = state.forms.filter(f=>f.completed||f.pendingSync).length;
+  const newCount = state.forms.filter(f=>f.isNew).length;
+  const offlineBanner = navigator.onLine && !state.offlineSession ? '' : `<div class="offline-banner"><b>Offline mode is active.</b> You can open only activities marked <b>Offline ready</b>. Finished work will remain on this device until it synchronizes.</div>`;
+  app.innerHTML = topbar() + `<div class="page">
+    ${offlineBanner}
+    <div class="profile-banner"><div><div class="eyebrow" style="color:#cfc8ff">Student dashboard</div><h1>Hello, ${esc(firstName(state.user.fullName))}!</h1><p>${esc(state.user.fullName)} · ID ${esc(state.user.studentId)} · ${esc(state.user.section)}</p></div><div class="avatar">🎓</div></div>
+    <div class="section-head"><div><div class="eyebrow">Assigned to your section</div><h2>Learning activities</h2><div class="last-check">${refreshing?'Updating activities…':'Last checked: '+esc(lastCheckedText())}</div></div><div class="toolbar">${newCount?`<div class="new-badge">${newCount} NEW</div>`:''}<div class="chip">${completed}/${state.forms.length} completed or queued</div>${navigator.onLine&&!state.offlineSession?'<button class="btn secondary small" onclick="checkNewActivities()">↻ Check new</button>':''}${state.pendingSyncCount&&navigator.onLine?`<button class="btn secondary small" onclick="syncPendingSubmissions(true)">Sync ${state.pendingSyncCount}</button>`:''}</div></div>
+    <div class="course-grid">${state.forms.length ? state.forms.map(courseCard).join('') : '<div class="card empty" style="grid-column:1/-1">No saved or published activities are available for your section.</div>'}</div>
+  </div>`;
+  updateNetworkUI();
 }
 
 function courseCard(form) {
@@ -721,7 +882,7 @@ function courseCard(form) {
       : form.offlineReady
         ? '<div class="offline-ready">✓ Offline ready</div>'
         : '';
-  return `<article class="course-card"><div class="course-cover accent-${esc(form.accent)}"><div class="course-icon">${esc(form.icon)}</div><div class="toolbar">${form.isNew?'<span class="new-badge">NEW</span>':''}<div class="course-type">${form.isQuiz?'Quiz':'Activity'}</div></div></div><div class="course-body"><h3>${esc(form.title)}</h3><p>${esc(trimText(form.description,120)||'Open this activity to view the instructions.')}</p><div class="meta"><span class="chip">${esc(form.subject)}</span><span class="chip">${form.questionCount} questions</span>${form.timeLimitMinutes?`<span class="chip">⏱ ${form.timeLimitMinutes} min</span>`:''}${form.antiCheatEnabled?'<span class="chip">🛡 Secured</span>':''}</div>${status}<div class="offline-actions" style="margin-top:12px"><button class="btn ${form.completed?'secondary':''}" onclick="openStudentActivity('${attr(form.formId)}')" ${canOpen?'':'disabled'}>${form.completed?'View':'Open'} activity</button>${online&&!form.completed?`<button class="btn secondary" onclick="downloadActivityOffline('${attr(form.formId)}',false,event)">${form.offlineReady?'Refresh offline':'Download offline'}</button>`:''}</div>${form.offlineReady&&form.offlineExpiresAt?`<div class="download-expiry">Offline copy valid until ${esc(new Date(form.offlineExpiresAt).toLocaleString())}</div>`:''}</div></article>`;
+  return `<article class="course-card"><div class="course-cover accent-${esc(form.accent)}"><div class="course-icon">${esc(form.icon)}</div><div class="toolbar">${form.isNew?'<span class="new-badge">NEW</span>':''}<div class="course-type">${esc(activityTypeLabel(form.activityType))}</div></div></div><div class="course-body"><h3>${esc(form.title)}</h3><p>${esc(trimText(form.description,120)||'Open this activity to view the instructions.')}</p><div class="meta"><span class="chip">${esc(form.subject)}</span><span class="chip">${form.questionCount} questions</span>${form.timeLimitMinutes?`<span class="chip">⏱ ${form.timeLimitMinutes} min</span>`:''}${form.antiCheatEnabled?'<span class="chip">🛡 Secured</span>':''}</div>${status}<div class="offline-actions" style="margin-top:12px"><button class="btn ${form.completed?'secondary':''}" onclick="openStudentActivity('${attr(form.formId)}')" ${canOpen?'':'disabled'}>${form.completed?'View':'Open'} activity</button>${online&&!form.completed?`<button class="btn secondary" onclick="downloadActivityOffline('${attr(form.formId)}',false,event)">${form.offlineReady?'Refresh offline':'Download offline'}</button>`:''}</div>${form.offlineReady&&form.offlineExpiresAt?`<div class="download-expiry">Offline copy valid until ${esc(new Date(form.offlineExpiresAt).toLocaleString())}</div>`:''}</div></article>`;
 }
 
 async function openStudentActivity(formId) {
@@ -751,7 +912,7 @@ async function openStudentActivity(formId) {
 function renderCourseIntro() {
   const f = state.currentForm;
   const sourceOffline = f._source === 'offline' || state.offlineSession || !navigator.onLine;
-  app.innerHTML = topbar() + `<div class="course-shell"><div class="course-intro"><div class="intro-cover accent-${esc(f.accent)}"><div class="intro-icon">${esc(f.icon)}</div><div class="eyebrow" style="color:#fff;margin-top:14px">${esc(f.subject)}</div><h1 style="margin:7px 0 0;font-size:34px">${esc(f.title)}</h1></div><div class="intro-body"><div class="toolbar" style="justify-content:space-between"><span class="source-note ${sourceOffline?'offline':''}">${sourceOffline?'📴 Offline copy':'☁ Online copy'}</span>${state.offlinePackage?'<span class="offline-ready">✓ Downloaded</span>':''}</div><p style="line-height:1.7">${nl2br(f.description||'Read each question carefully and submit your work when finished.')}</p><div class="toolbar" style="margin:18px 0"><span class="chip">${f.questions.length} questions</span>${f.timeLimitMinutes?`<span class="chip">⏱ ${f.timeLimitMinutes} minutes</span>`:'<span class="chip">No time limit</span>'}${f.antiCheatEnabled?`<span class="chip">🛡 Maximum ${f.maxViolations} violations</span>`:''}<span class="chip">Account: ${esc(state.user.username)}</span></div>${sourceOffline?'<div class="offline-banner"><b>Offline attempt:</b> your answers, timer, and violations will be saved on this device. Submit before the offline package expires.</div>':''}${f.antiCheatEnabled?'<div class="card" style="background:#fff8ef;border-color:#f3d2a5"><b>Anti-cheating is enabled.</b><br><span class="muted">Tab switching, leaving the browser, copy/paste, right-click, restricted shortcuts, and fullscreen exit may be recorded.</span></div>':''}<div class="toolbar"><button class="btn secondary" onclick="renderStudentHome()">Back</button>${navigator.onLine&&!state.offlinePackage?`<button class="btn secondary" onclick="downloadActivityOffline('${attr(f.formId)}',true,event)">Download offline</button>`:''}<button id="startButton" class="btn" onclick="beginStudentActivity()">${sourceOffline?'Start offline':(f.timeLimitMinutes||f.antiCheatEnabled?'Start secured activity':'Start activity')}</button></div></div></div></div>`;
+  app.innerHTML = topbar() + `<div class="course-shell"><div class="course-intro"><div class="intro-cover accent-${esc(f.accent)}"><div class="intro-icon">${esc(f.icon)}</div><div class="eyebrow" style="color:#fff;margin-top:14px">${esc(f.subject)}</div><h1 style="margin:7px 0 0;font-size:34px">${esc(f.title)}</h1></div><div class="intro-body"><div class="toolbar" style="justify-content:space-between"><span class="source-note ${sourceOffline?'offline':''}">${sourceOffline?'📴 Offline copy':'☁ Online copy'}</span>${state.offlinePackage?'<span class="offline-ready">✓ Downloaded</span>':''}</div><p style="line-height:1.7">${nl2br(f.description||'Read each question carefully and submit your work when finished.')}</p><div class="toolbar" style="margin:18px 0"><span class="chip">${esc(activityTypeLabel(f.activityType))}</span><span class="chip">${f.questions.length} questions</span>${f.timeLimitMinutes?`<span class="chip">⏱ ${f.timeLimitMinutes} minutes</span>`:'<span class="chip">No time limit</span>'}${f.antiCheatEnabled?`<span class="chip">🛡 Maximum ${f.maxViolations} violations</span>`:''}<span class="chip">ID: ${esc(state.user.studentId)}</span></div>${sourceOffline?'<div class="offline-banner"><b>Offline attempt:</b> your answers, timer, and violations will be saved on this device. Submit before the offline package expires.</div>':''}${f.antiCheatEnabled?'<div class="card" style="background:#fff8ef;border-color:#f3d2a5"><b>Anti-cheating is enabled.</b><br><span class="muted">Tab switching, leaving the browser, copy/paste, right-click, restricted shortcuts, and fullscreen exit may be recorded.</span></div>':''}<div class="toolbar"><button class="btn secondary" onclick="renderStudentHome()">Back</button>${navigator.onLine&&!state.offlinePackage?`<button class="btn secondary" onclick="downloadActivityOffline('${attr(f.formId)}',true,event)">Download offline</button>`:''}<button id="startButton" class="btn" onclick="beginStudentActivity()">${sourceOffline?'Start offline':(f.timeLimitMinutes||f.antiCheatEnabled?'Start secured activity':'Start activity')}</button></div></div></div></div>`;
 }
 
 async function beginStudentActivity() {
@@ -1121,6 +1282,22 @@ async function syncPendingSubmissions(showMessages=true) {
   return state.pendingSyncCount===0;
 }
 
+function staffFormsCacheKey() {
+  return `senselearn_staff_forms_${state.user?.userId || state.user?.username || 'staff'}`;
+}
+function getCachedStaffForms() {
+  try { return JSON.parse(localStorage.getItem(staffFormsCacheKey()) || '[]'); }
+  catch (error) { return []; }
+}
+function cacheStaffForms(forms) {
+  try { localStorage.setItem(staffFormsCacheKey(), JSON.stringify(forms || [])); }
+  catch (error) {}
+}
+function paginationControls(page, totalPages, handler, total) {
+  if (Number(totalPages || 1) <= 1) return `<div class="pagination"><span>${Number(total||0)} record${Number(total||0)===1?'':'s'}</span></div>`;
+  return `<div class="pagination"><button class="btn secondary small" onclick="${handler}(${Math.max(1,page-1)})" ${page<=1?'disabled':''}>Previous</button><span>Page ${page} of ${totalPages} · ${Number(total||0)} records</span><button class="btn secondary small" onclick="${handler}(${Math.min(totalPages,page+1)})" ${page>=totalPages?'disabled':''}>Next</button></div>`;
+}
+
 function activitySeenKey() {
   return `senselearn_seen_${state.user?.userId || state.user?.username || 'student'}`;
 }
@@ -1182,8 +1359,8 @@ async function handleOnline() {
   updateNetworkUI();
   toast('Internet connection restored. Synchronizing…');
   if(state.user?.role==='student') {
-    await syncPendingSubmissions(true);
-    if(!examActive()) renderStudentHome();
+    syncPendingSubmissions(true);
+    if(!examActive()) renderStudentHome(null, {refresh:true, quiet:true});
   }
 }
 function handleOffline() {

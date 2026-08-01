@@ -1,17 +1,18 @@
-SENSELEARN QUICK DEPLOY CHECKLIST
+SENSELEARN ACTIVITY TYPES + QUICK STUDENT LOGIN
 
-[ ] Replace Apps Script Code.gs
+[ ] Back up the Google Sheet
+[ ] Replace Apps Script Code.gs with backend/Code.gs
 [ ] Run setupApp once
-[ ] Deploy Apps Script as Web app
-[ ] Execute as Me
-[ ] Access: Anyone
-[ ] Copy the /exec URL
-[ ] Deploy this folder to Vercel
-[ ] Add APPS_SCRIPT_URL in Vercel Environment Variables
-[ ] Redeploy Vercel production
-[ ] Test Admin login
-[ ] Test Student login
-[ ] Test NEW activity badge
-[ ] Test Download offline
-[ ] Test installed app with internet off
-[ ] Test offline submission and later synchronization
+[ ] Edit Apps Script deployment and create a New version
+[ ] Confirm the existing /exec URL still works
+[ ] Replace project files in the existing VS Code folder
+[ ] git add .
+[ ] git commit -m "Add activity types and quick student login"
+[ ] git push
+[ ] Wait for Vercel deployment to show Ready
+[ ] Log in as Admin > Settings and confirm/change School Code
+[ ] Add one test Student with Full Name, Student ID, and Section
+[ ] Test Student login using School Code + Student ID
+[ ] Create each activity type and verify the label
+[ ] Open the installed app online once, refresh, close, and reopen
+[ ] Test offline download and later result sync
