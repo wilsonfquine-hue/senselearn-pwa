@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'senselearn-assessment-lrn-v1';
-const STATIC_CACHE = 'senselearn-static-v5-assessment-lrn';
+const SHELL_CACHE = 'senselearn-reattempt-images-v1';
+const STATIC_CACHE = 'senselearn-static-v6-reattempt-images';
 const APP_SHELL = [
   '/',
   '/index.html',

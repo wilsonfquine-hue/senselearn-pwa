@@ -116,7 +116,8 @@ async function initializeApp() {
 async function run(functionName, ...args) {
   if (!navigator.onLine) throw new Error('You are offline. This action needs internet.');
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25000);
+  const timeoutMs = functionName === 'uploadQuestionImage' ? 60000 : 25000;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch('/api/apps-script', {
       method: 'POST',
@@ -720,7 +721,7 @@ async function newActivity() {
     accent:'violet', icon:'📘', activityType:'quiz', assessmentCode:generateAssessmentCodeClient(), isQuiz:true, status:'draft', limitOneResponse:true,
     showScore:true, timeLimitMinutes:0, antiCheatEnabled:false, maxViolations:3,
     requireFullscreen:false, ownerUserId:state.user.userId, targetSections:'',
-    questions:[{questionId:'',type:'multiple_choice',question:'',required:true,options:['Option 1','Option 2'],answer:'',points:1}]
+    questions:[{questionId:'',type:'multiple_choice',question:'',imageUrl:'',required:true,options:['Option 1','Option 2'],optionImages:['',''],answer:'',points:1}]
   };
   renderActivityEditor();
 }
@@ -812,15 +813,21 @@ function activityTypeLabel(value) {
 }
 
 function addQuestion(data = {}) {
+  const options = Array.isArray(data.options) && data.options.length ? data.options : ['Option 1','Option 2'];
+  const optionImages = Array.isArray(data.optionImages) ? data.optionImages.slice(0, options.length) : [];
+  while (optionImages.length < options.length) optionImages.push('');
   const q = {
-    questionId:data.questionId||'', type:data.type||'multiple_choice', question:data.question||'',
-    required:data.required!==false, options:data.options||['Option 1','Option 2'],
+    questionId:data.questionId||'', type:data.type||'multiple_choice', question:data.question||'', imageUrl:data.imageUrl||'',
+    required:data.required!==false, options, optionImages,
     answer:data.answer??'', points:data.points??1
   };
   const card = document.createElement('div');
   card.className = 'card question-card';
   card._qdata = q;
-  card.innerHTML = `<div class="row2"><div class="field"><label>Question</label><input class="q-text" value="${attr(q.question)}" placeholder="Type the question"></div><div class="field"><label>Question type</label><select class="q-type" onchange="questionTypeChanged(this)">${questionTypeOptions(q.type)}</select></div></div><div class="options-list"></div><div class="scoring-area"></div><div class="divider"></div><div class="toolbar"><label class="switchline"><input class="q-required" type="checkbox" ${q.required?'checked':''}> Required</label><button class="btn secondary small" onclick="moveQuestion(this,-1)">↑ Up</button><button class="btn secondary small" onclick="moveQuestion(this,1)">↓ Down</button><button class="btn danger small" onclick="this.closest('.question-card').remove()">Remove</button></div>`;
+  card.innerHTML = `<div class="question-card-head"><div><div class="eyebrow">Question</div><h3 class="question-editor-title">Build the prompt</h3></div><div class="question-grip">⋮⋮</div></div>
+    <div class="row2"><div class="field"><label>Question text</label><textarea class="q-text" placeholder="Type the question, directions, or problem">${esc(q.question)}</textarea></div><div class="field"><label>Question type</label><select class="q-type" onchange="questionTypeChanged(this)">${questionTypeOptions(q.type)}</select></div></div>
+    <div class="media-editor question-media"><input class="q-image-url" type="hidden" value="${attr(q.imageUrl)}"><div class="q-image-preview image-preview-box">${q.imageUrl?`<img src="${attr(q.imageUrl)}" alt="Question image">`:'<span>🖼️ Optional question image</span>'}</div><div class="toolbar"><label class="btn secondary small image-upload-label">Upload question image<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onchange="handleQuestionImageUpload(this)" hidden></label><button type="button" class="btn ghost small" onclick="removeQuestionImage(this)" ${q.imageUrl?'':'disabled'}>Remove image</button></div><div class="muted image-help">Images are compressed before upload and stored in a SenseLearn folder in Google Drive.</div></div>
+    <div class="options-list"></div><div class="scoring-area"></div><div class="divider"></div><div class="toolbar"><label class="switchline"><input class="q-required" type="checkbox" ${q.required?'checked':''}> Required</label><button class="btn secondary small" onclick="moveQuestion(this,-1)">↑ Up</button><button class="btn secondary small" onclick="moveQuestion(this,1)">↓ Down</button><button class="btn danger small" onclick="this.closest('.question-card').remove()">Remove</button></div>`;
   document.getElementById('questionsArea').appendChild(card);
   renderQuestionExtras(card,q);
 }
@@ -834,14 +841,21 @@ function questionTypeChanged(select) {
   const card = select.closest('.question-card');
   const q = readQuestionCard(card);
   q.type = select.value;
-  if (['multiple_choice','checkbox','dropdown'].includes(q.type) && q.options.length < 2) q.options = ['Option 1','Option 2'];
+  if (['multiple_choice','checkbox','dropdown'].includes(q.type) && q.options.length < 2) {
+    q.options = ['Option 1','Option 2']; q.optionImages = ['',''];
+  }
   renderQuestionExtras(card,q);
 }
 
 function renderQuestionExtras(card,q) {
   const choice = ['multiple_choice','checkbox','dropdown'].includes(q.type);
-  card.querySelector('.options-list').innerHTML = choice ? `<div class="field" style="margin-top:13px"><label>Answer choices</label>${(q.options||[]).map(o=>`<div class="option-row"><input class="q-option" value="${attr(o)}"><button class="btn danger small" onclick="removeOption(this)">×</button></div>`).join('')}<button class="btn secondary small" style="margin-top:8px" onclick="addOption(this)">+ Add choice</button></div>` : '';
+  const images = Array.isArray(q.optionImages) ? q.optionImages : [];
+  card.querySelector('.options-list').innerHTML = choice ? `<div class="field" style="margin-top:13px"><label>Answer choices</label><div class="choice-editor-list">${(q.options||[]).map((o,index)=>optionEditorRow(o,images[index]||'',index)).join('')}</div><button class="btn secondary small" style="margin-top:10px" onclick="addOption(this)">+ Add choice</button><div class="muted image-help">Each choice can contain text, an image, or both.</div></div>` : '';
   card.querySelector('.scoring-area').innerHTML = buildScoringHtml(q,choice);
+}
+
+function optionEditorRow(text,imageUrl,index) {
+  return `<div class="option-row"><div class="option-index">${String.fromCharCode(65+index)}</div><div class="option-content"><input class="q-option" value="${attr(text)}" placeholder="Choice ${index+1}"><input class="q-option-image" type="hidden" value="${attr(imageUrl)}"><div class="option-image-preview ${imageUrl?'has-image':''}">${imageUrl?`<img src="${attr(imageUrl)}" alt="Choice image">`:'<span>No image</span>'}</div></div><div class="option-tools"><label class="btn secondary small image-upload-label">Image<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onchange="handleOptionImageUpload(this)" hidden></label><button type="button" class="btn ghost small" onclick="removeOptionImage(this)" ${imageUrl?'':'disabled'}>Clear</button><button type="button" class="btn danger small" onclick="removeOption(this)">×</button></div></div>`;
 }
 
 function buildScoringHtml(q,choice) {
@@ -849,9 +863,9 @@ function buildScoringHtml(q,choice) {
   let answer = '';
   if (choice) {
     if (q.type === 'checkbox') {
-      answer = `<div class="field" style="margin-top:13px"><label>Correct answer(s)</label>${(q.options||[]).map(o=>`<label class="answer-choice"><input class="q-answer-check" type="checkbox" value="${attr(o)}" ${(Array.isArray(q.answer)?q.answer:[]).includes(o)?'checked':''}><span>${esc(o)}</span></label>`).join('')}</div>`;
+      answer = `<div class="field" style="margin-top:13px"><label>Correct answer(s)</label>${(q.options||[]).map((o,index)=>`<label class="answer-choice answer-key-choice"><input class="q-answer-check" type="checkbox" value="${attr(o)}" ${(Array.isArray(q.answer)?q.answer:[]).includes(o)?'checked':''}><span><b>${String.fromCharCode(65+index)}.</b> ${esc(o)}</span></label>`).join('')}</div>`;
     } else {
-      answer = `<div class="field" style="margin-top:13px"><label>Correct answer</label><select class="q-answer"><option value="">Select answer</option>${(q.options||[]).map(o=>`<option value="${attr(o)}" ${String(q.answer)===String(o)?'selected':''}>${esc(o)}</option>`).join('')}</select></div>`;
+      answer = `<div class="field" style="margin-top:13px"><label>Correct answer</label><select class="q-answer"><option value="">Select answer</option>${(q.options||[]).map((o,index)=>`<option value="${attr(o)}" ${String(q.answer)===String(o)?'selected':''}>${String.fromCharCode(65+index)}. ${esc(o)}</option>`).join('')}</select></div>`;
     }
   } else if (q.type === 'short_answer') {
     answer = `<div class="field" style="margin-top:13px"><label>Accepted answer</label><input class="q-answer" value="${attr(q.answer||'')}" placeholder="Capitalization is ignored"></div>`;
@@ -865,6 +879,7 @@ function addOption(button) {
   const card = button.closest('.question-card');
   const q = readQuestionCard(card);
   q.options.push('Option ' + (q.options.length + 1));
+  q.optionImages.push('');
   renderQuestionExtras(card,q);
 }
 
@@ -874,7 +889,7 @@ function removeOption(button) {
   const rows = [...card.querySelectorAll('.option-row')];
   const index = rows.indexOf(button.closest('.option-row'));
   if (q.options.length <= 2) return toast('At least two choices are required.', true);
-  q.options.splice(index,1);
+  q.options.splice(index,1); q.optionImages.splice(index,1);
   renderQuestionExtras(card,q);
 }
 
@@ -892,17 +907,104 @@ function refreshQuestionScoring() {
 function readQuestionCard(card) {
   const old = card._qdata || {};
   const type = card.querySelector('.q-type').value;
-  const options = [...card.querySelectorAll('.q-option')].map(x=>x.value.trim()).filter(Boolean);
+  const rows = [...card.querySelectorAll('.option-row')];
+  const options = [];
+  const optionImages = [];
+  rows.forEach((row,index)=>{
+    const imageUrl = row.querySelector('.q-option-image')?.value || '';
+    let text = row.querySelector('.q-option')?.value.trim() || '';
+    if (!text && imageUrl) text = `Choice ${index+1}`;
+    if (!text && !imageUrl) return;
+    options.push(text); optionImages.push(imageUrl);
+  });
   let answer = '';
   if (type === 'checkbox') answer = [...card.querySelectorAll('.q-answer-check:checked')].map(x=>x.value);
   else if (card.querySelector('.q-answer')) answer = card.querySelector('.q-answer').value;
   const q = {
     questionId:old.questionId||'', type, question:card.querySelector('.q-text').value.trim(),
-    required:card.querySelector('.q-required').checked, options, answer,
+    imageUrl:card.querySelector('.q-image-url')?.value || '',
+    required:card.querySelector('.q-required').checked, options, optionImages, answer,
     points:Number(card.querySelector('.q-points')?.value||0)
   };
   card._qdata = q;
   return q;
+}
+
+async function handleQuestionImageUpload(input) {
+  const card = input.closest('.question-card');
+  await uploadEditorImage(input, url => {
+    card.querySelector('.q-image-url').value = url;
+    card.querySelector('.q-image-preview').innerHTML = `<img src="${attr(url)}" alt="Question image">`;
+    card.querySelector('[onclick="removeQuestionImage(this)"]').disabled = false;
+  });
+}
+
+async function handleOptionImageUpload(input) {
+  const row = input.closest('.option-row');
+  await uploadEditorImage(input, url => {
+    row.querySelector('.q-option-image').value = url;
+    const preview = row.querySelector('.option-image-preview');
+    preview.classList.add('has-image');
+    preview.innerHTML = `<img src="${attr(url)}" alt="Choice image">`;
+    row.querySelector('[onclick="removeOptionImage(this)"]').disabled = false;
+  });
+}
+
+async function uploadEditorImage(input,onSaved) {
+  const file = input.files?.[0];
+  if (!file) return;
+  if (!file.type.startsWith('image/')) return toast('Please select an image file.',true);
+  if (file.size > 10*1024*1024) return toast('Choose an image smaller than 10 MB.',true);
+  input.disabled = true;
+  const label = input.closest('label');
+  const oldText = label?.childNodes?.[0]?.textContent || 'Image';
+  if (label?.childNodes?.[0]) label.childNodes[0].textContent = 'Uploading…';
+  try {
+    const dataUrl = await compressImageForUpload(file);
+    const result = await run('uploadQuestionImage',state.token,{dataUrl,fileName:file.name});
+    onSaved(result.url);
+    toast('Image uploaded.');
+  } catch(error) { toast(error.message,true); }
+  finally {
+    input.value=''; input.disabled=false;
+    if (label?.childNodes?.[0]) label.childNodes[0].textContent = oldText;
+  }
+}
+
+function removeQuestionImage(button) {
+  const card = button.closest('.question-card');
+  card.querySelector('.q-image-url').value='';
+  card.querySelector('.q-image-preview').innerHTML='<span>🖼️ Optional question image</span>';
+  button.disabled=true;
+}
+
+function removeOptionImage(button) {
+  const row=button.closest('.option-row');
+  row.querySelector('.q-option-image').value='';
+  const preview=row.querySelector('.option-image-preview');
+  preview.classList.remove('has-image'); preview.innerHTML='<span>No image</span>';
+  button.disabled=true;
+}
+
+async function compressImageForUpload(file) {
+  const source = await fileToDataUrl(file);
+  const image = await loadImageElement(source);
+  const maxSide = 1600;
+  const scale = Math.min(1,maxSide/Math.max(image.naturalWidth||image.width,image.naturalHeight||image.height));
+  const canvas=document.createElement('canvas');
+  canvas.width=Math.max(1,Math.round((image.naturalWidth||image.width)*scale));
+  canvas.height=Math.max(1,Math.round((image.naturalHeight||image.height)*scale));
+  const ctx=canvas.getContext('2d');
+  ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.drawImage(image,0,0,canvas.width,canvas.height);
+  return canvas.toDataURL('image/jpeg',0.84);
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('The image could not be read.'));reader.readAsDataURL(file);});
+}
+function loadImageElement(src) {
+  return new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image);image.onerror=()=>reject(new Error('The selected image could not be opened.'));image.src=src;});
 }
 
 async function saveCurrentActivity(status) {
@@ -962,17 +1064,49 @@ async function viewResults(formId, page = 1) {
   app.innerHTML = topbar() + '<div class="page"><div class="card empty">Loading results…</div></div>';
   try {
     const data = await run('getResponsesPage', state.token, formId, state.resultsPage, state.resultsPageSize, query);
-    const qmap = {}; data.form.questions.forEach(q=>qmap[q.questionId]=q.question);
+    const qmap = {}; data.form.questions.forEach(q=>qmap[q.questionId]=q.question||'Image question');
     const s = data.summary;
-    app.innerHTML = topbar() + `<div class="page">
-      <div class="section-head"><div><div class="eyebrow">Results</div><h1>${esc(data.form.title)}</h1><div class="muted">Owner: ${esc(data.form.ownerName)} · Sections: ${esc(data.form.targetSections||'All')}</div></div><button class="btn secondary" onclick="showActivities()">Back</button></div>
-      <div class="stats-grid"><div class="stat"><strong>${s.responseCount}</strong><span>Responses</span></div><div class="stat"><strong>${s.averagePercentage===null?'—':s.averagePercentage+'%'}</strong><span>Class average</span></div><div class="stat"><strong>${s.highestPercentage===null?'—':s.highestPercentage+'%'}</strong><span>Highest</span></div><div class="stat"><strong>${formatDuration(s.averageDurationSeconds)}</strong><span>Average time</span></div></div>
-      <form class="card toolbar" style="padding:14px" onsubmit="event.preventDefault();viewResults('${attr(formId)}',1)"><div class="field" style="flex:1;min-width:220px"><label>Search this activity</label><input id="resultsSearch" value="${attr(query)}" placeholder="Student name, ID, or section"></div><button class="btn secondary" type="submit">Search</button></form>
-      <div class="card table-wrap"><table class="data-table"><thead><tr><th>Date</th><th>Student</th><th>Score</th><th>Time</th><th>Security</th><th>Answers</th></tr></thead><tbody>${data.responses.length ? data.responses.map(r=>`<tr><td>${esc(r.timestamp)}</td><td><b>${esc(r.studentName)}</b><br><span class="muted">${esc(r.studentId)} · ${esc(r.section)}</span></td><td>${data.form.isQuiz?`${r.score}/${r.totalPoints}<br><b>${r.percentage}%</b>`:'—'}${r.autoSubmitted?'<br><span class="auto-badge">AUTO-SUBMITTED</span>':''}</td><td>${formatDuration(r.durationSeconds)}${r.offlineMode?'<br><span class="auto-badge" style="background:#fff0d8;color:#995007">OFFLINE SYNC</span>':''}</td><td><b>${r.violationCount} violation${r.violationCount===1?'':'s'}</b><br><span class="muted">${esc(formatSubmissionReason(r.submissionReason))}</span>${r.violations.length?`<details style="margin-top:7px"><summary>View details</summary>${r.violations.map(v=>`<div class="violation-detail">• ${esc(v.type)}${v.detail?' ('+esc(v.detail)+')':''} — Q${esc(v.question)}</div>`).join('')}</details>`:''}</td><td>${Object.entries(r.answers).map(([id,a])=>`<div style="margin-bottom:7px"><b>${esc(qmap[id]||id)}:</b> ${esc(Array.isArray(a)?a.join(', '):a)}</div>`).join('')}</td></tr>`).join('') : '<tr><td colspan="6" class="empty">No responses matched.</td></tr>'}</tbody></table></div>
+    const bands=s.performanceBands||{excellent:0,proficient:0,developing:0,needsSupport:0};
+    const bandTotal=Math.max(1,Object.values(bands).reduce((a,b)=>a+Number(b||0),0));
+    app.innerHTML = topbar() + `<div class="page results-page">
+      <section class="results-hero accent-${esc(data.form.accent)}"><div><div class="eyebrow" style="color:#fff">${esc(activityTypeLabel(data.form.activityType))} results</div><h1>${esc(data.form.title)}</h1><p>${esc(data.form.subject)} · Code ${esc(data.form.assessmentCode||'—')} · ${esc(data.form.targetSections||'All sections')}</p></div><div class="results-hero-icon">${esc(data.form.icon||'📊')}</div></section>
+      <div class="section-head"><div><div class="eyebrow">Class overview</div><h2>Performance at a glance</h2><div class="muted">${s.uniqueStudents||0} students · ${s.responseCount} total attempts</div></div><button class="btn secondary" onclick="showActivities()">Back</button></div>
+      <div class="stats-grid engaging-stats"><div class="stat stat-icon"><i>👥</i><strong>${s.uniqueStudents||0}</strong><span>Students</span></div><div class="stat stat-icon"><i>🎯</i><strong>${s.averagePercentage===null?'—':s.averagePercentage+'%'}</strong><span>Class average</span></div><div class="stat stat-icon"><i>🏆</i><strong>${s.highestPercentage===null?'—':s.highestPercentage+'%'}</strong><span>Highest score</span></div><div class="stat stat-icon"><i>⏱️</i><strong>${formatDuration(s.averageDurationSeconds)}</strong><span>Average time</span></div></div>
+      ${data.form.isQuiz?`<div class="card performance-card"><div class="section-head"><div><div class="eyebrow">Score distribution</div><h3>Performance levels</h3></div></div><div class="performance-bars">${performanceBar('Excellent','90–100%',bands.excellent,bandTotal,'excellent')}${performanceBar('Proficient','75–89%',bands.proficient,bandTotal,'proficient')}${performanceBar('Developing','60–74%',bands.developing,bandTotal,'developing')}${performanceBar('Needs support','Below 60%',bands.needsSupport,bandTotal,'support')}</div></div>`:''}
+      <form class="card toolbar result-search" onsubmit="event.preventDefault();viewResults('${attr(formId)}',1)"><div class="field" style="flex:1;min-width:220px"><label>Search results</label><input id="resultsSearch" value="${attr(query)}" placeholder="Student name, LRN, or section"></div><button class="btn secondary" type="submit">Search</button></form>
+      <div class="result-response-list">${data.responses.length?data.responses.map(r=>resultResponseCard(r,data.form,qmap)).join(''):'<div class="card empty">No responses matched.</div>'}</div>
       ${paginationControls(data.page, data.totalPages, 'goResultsPage', data.total)}
     </div>`;
   } catch (error) { handleSessionError(error); }
 }
+
+function performanceBar(label,range,count,total,kind) {
+  const width=Math.round((Number(count||0)/Math.max(1,total))*100);
+  return `<div class="performance-row"><div class="performance-label"><b>${esc(label)}</b><span>${esc(range)}</span></div><div class="performance-track"><div class="performance-fill ${kind}" style="width:${width}%"></div></div><strong>${Number(count||0)}</strong></div>`;
+}
+
+function resultResponseCard(r,form,qmap) {
+  const percent=r.percentage===null?null:Number(r.percentage);
+  const level=performanceLevel(percent);
+  const remaining=r.reattemptRemaining===null?null:Number(r.reattemptRemaining||0);
+  return `<article class="card result-response-card"><div class="result-person"><div class="student-avatar">${esc(initials(r.studentName))}</div><div><h3>${esc(r.studentName)}</h3><div class="muted">LRN ${esc(r.studentId)} · ${esc(r.section)}</div><div class="toolbar" style="margin-top:7px"><span class="attempt-badge">Attempt ${Number(r.attemptNumber||1)}</span>${r.offlineMode?'<span class="auto-badge offline-badge">OFFLINE SYNC</span>':''}${r.autoSubmitted?'<span class="auto-badge">AUTO-SUBMITTED</span>':''}${remaining>0?`<span class="reattempt-ready">Re-attempt available</span>`:''}</div></div></div><div class="result-score-block ${level.kind}">${form.isQuiz&&percent!==null?`<strong>${percent}%</strong><span>${r.score}/${r.totalPoints} · ${esc(level.label)}</span>`:'<strong>✓</strong><span>Submitted</span>'}</div><div class="result-meta-grid"><div><span>Date</span><b>${esc(r.timestamp)}</b></div><div><span>Time</span><b>${formatDuration(r.durationSeconds)}</b></div><div><span>Security</span><b>${r.violationCount} violation${r.violationCount===1?'':'s'}</b></div><div><span>Submission</span><b>${esc(formatSubmissionReason(r.submissionReason))}</b></div></div><div class="result-card-actions">${r.isLatestAttempt&&form.limitOneResponse?`<button class="btn good small" onclick="allowReattempt('${attr(form.formId)}','${attr(r.studentId)}','${attr(r.studentName)}')">↻ Allow re-attempt</button>`:''}<details><summary>View answers and security details</summary><div class="answer-details">${Object.entries(r.answers).map(([id,a])=>`<div class="answer-detail"><b>${esc(qmap[id]||id)}</b><span>${esc(Array.isArray(a)?a.join(', '):a||'No answer')}</span></div>`).join('')}${r.violations.length?`<div class="violation-panel"><b>Recorded violations</b>${r.violations.map(v=>`<div class="violation-detail">• ${esc(v.type)}${v.detail?' ('+esc(v.detail)+')':''} — Q${esc(v.question)}</div>`).join('')}</div>`:''}</div></details></div></article>`;
+}
+
+async function allowReattempt(formId,studentId,studentName) {
+  if(!confirm(`Allow one additional attempt for ${studentName}? The student will use the same assessment code and LRN.`)) return;
+  try { const result=await run('grantReattempt',state.token,formId,studentId); toast(result.message||'Re-attempt allowed.'); viewResults(formId,state.resultsPage); }
+  catch(error){ handleSessionError(error); }
+}
+
+function performanceLevel(percent) {
+  if(percent===null||!Number.isFinite(percent)) return {label:'Submitted',kind:'neutral',emoji:'✅',message:'Your work was submitted successfully.'};
+  if(percent>=90) return {label:'Excellent',kind:'excellent',emoji:'🏆',message:'Outstanding work! You showed excellent understanding.'};
+  if(percent>=75) return {label:'Proficient',kind:'proficient',emoji:'🌟',message:'Great job! You demonstrated solid understanding.'};
+  if(percent>=60) return {label:'Developing',kind:'developing',emoji:'🚀',message:'Good effort. Review the lesson and keep improving.'};
+  return {label:'Keep practicing',kind:'support',emoji:'🌱',message:'Every attempt helps you learn. Review and try again when your teacher allows it.'};
+}
+
+function initials(name){return String(name||'?').trim().split(/\s+/).slice(0,2).map(x=>x[0]||'').join('').toUpperCase()||'?';}
 
 function goResultsPage(page) { viewResults(state.resultsFormId, page); }
 
@@ -1040,15 +1174,17 @@ async function renderStudentDashboard(forms, refreshing) {
 
 function courseCard(form) {
   const online = navigator.onLine && !state.offlineSession;
-  const canOpen = online || form.offlineReady;
+  const canOpen = (online || form.offlineReady) && !form.pendingSync;
   const status = form.pendingSync
     ? '<div class="pending-sync">⏳ Waiting to sync</div>'
-    : form.completed
-      ? `<div class="answered">Completed${form.lastPercentage!==null?' · '+form.lastPercentage+'%':''}</div>`
-      : form.offlineReady
-        ? '<div class="offline-ready">✓ Offline ready</div>'
-        : '';
-  return `<article class="course-card"><div class="course-cover accent-${esc(form.accent)}"><div class="course-icon">${esc(form.icon)}</div><div class="toolbar">${form.isNew?'<span class="new-badge">NEW</span>':''}<div class="course-type">${esc(activityTypeLabel(form.activityType))}</div></div></div><div class="course-body"><h3>${esc(form.title)}</h3><p>${esc(trimText(form.description,120)||'Open this activity to view the instructions.')}</p><div class="meta"><span class="chip">${esc(form.subject)}</span><span class="chip">${form.questionCount} questions</span>${form.timeLimitMinutes?`<span class="chip">⏱ ${form.timeLimitMinutes} min</span>`:''}${form.antiCheatEnabled?'<span class="chip">🛡 Secured</span>':''}</div>${status}<div class="offline-actions" style="margin-top:12px"><button class="btn ${form.completed?'secondary':''}" onclick="openStudentActivity('${attr(form.formId)}')" ${canOpen?'':'disabled'}>${form.completed?'View':'Open'} activity</button>${online&&!form.completed?`<button class="btn secondary" onclick="downloadActivityOffline('${attr(form.formId)}',false,event)">${form.offlineReady?'Refresh offline':'Download offline'}</button>`:''}</div>${form.offlineReady&&form.offlineExpiresAt?`<div class="download-expiry">Offline copy valid until ${esc(new Date(form.offlineExpiresAt).toLocaleString())}</div>`:''}</div></article>`;
+    : form.reattemptAvailable
+      ? `<div class="reattempt-ready">↻ Re-attempt ${Number(form.attemptCount||0)+1} is available</div>`
+      : form.completed
+        ? `<div class="answered">Completed${form.lastPercentage!==null?' · '+form.lastPercentage+'%':''}</div>`
+        : form.offlineReady
+          ? '<div class="offline-ready">✓ Offline ready</div>'
+          : '';
+  return `<article class="course-card"><div class="course-cover accent-${esc(form.accent)}"><div class="course-icon">${esc(form.icon)}</div><div class="toolbar">${form.isNew?'<span class="new-badge">NEW</span>':''}<div class="course-type">${esc(activityTypeLabel(form.activityType))}</div></div></div><div class="course-body"><h3>${esc(form.title)}</h3><p>${esc(trimText(form.description,120)||'Open this activity to view the instructions.')}</p><div class="meta"><span class="chip">${esc(form.subject)}</span><span class="chip">${form.questionCount} questions</span>${form.timeLimitMinutes?`<span class="chip">⏱ ${form.timeLimitMinutes} min</span>`:''}${form.antiCheatEnabled?'<span class="chip">🛡 Secured</span>':''}</div>${status}<div class="offline-actions" style="margin-top:12px"><button class="btn ${form.completed&&!form.reattemptAvailable?'secondary':''}" onclick="openStudentActivity('${attr(form.formId)}')" ${canOpen?'':'disabled'}>${form.pendingSync?'Waiting to sync':(form.reattemptAvailable?'Start re-attempt':(form.completed?'View':'Open'))} activity</button>${online&&(!form.completed||form.reattemptAvailable)?`<button class="btn secondary" onclick="downloadActivityOffline('${attr(form.formId)}',false,event)">${form.offlineReady?'Refresh offline':'Download offline'}</button>`:''}</div>${form.offlineReady&&form.offlineExpiresAt?`<div class="download-expiry">Offline copy valid until ${esc(new Date(form.offlineExpiresAt).toLocaleString())}</div>`:''}</div></article>`;
 }
 
 async function openStudentActivity(formId) {
@@ -1078,7 +1214,7 @@ async function openStudentActivity(formId) {
 function renderCourseIntro() {
   const f = state.currentForm;
   const sourceOffline = f._source === 'offline' || state.offlineSession || !navigator.onLine;
-  app.innerHTML = topbar() + `<div class="course-shell"><div class="course-intro"><div class="intro-cover accent-${esc(f.accent)}"><div class="intro-icon">${esc(f.icon)}</div><div class="eyebrow" style="color:#fff;margin-top:14px">${esc(f.subject)}</div><h1 style="margin:7px 0 0;font-size:34px">${esc(f.title)}</h1></div><div class="intro-body"><div class="toolbar" style="justify-content:space-between"><span class="source-note ${sourceOffline?'offline':''}">${sourceOffline?'📴 Offline copy':'☁ Online copy'}</span>${state.offlinePackage?'<span class="offline-ready">✓ Downloaded</span>':''}</div><p style="line-height:1.7">${nl2br(f.description||'Read each question carefully and submit your work when finished.')}</p><div class="toolbar" style="margin:18px 0"><span class="chip">${esc(activityTypeLabel(f.activityType))}</span><span class="chip">${f.questions.length} questions</span>${f.timeLimitMinutes?`<span class="chip">⏱ ${f.timeLimitMinutes} minutes</span>`:'<span class="chip">No time limit</span>'}${f.antiCheatEnabled?`<span class="chip">🛡 Maximum ${f.maxViolations} violations</span>`:''}<span class="chip">ID: ${esc(state.user.studentId)}</span></div>${sourceOffline?'<div class="offline-banner"><b>Offline attempt:</b> your answers, timer, and violations will be saved on this device. Submit before the offline package expires.</div>':''}${f.antiCheatEnabled?'<div class="card" style="background:#fff8ef;border-color:#f3d2a5"><b>Anti-cheating is enabled.</b><br><span class="muted">Tab switching, leaving the browser, copy/paste, right-click, restricted shortcuts, and fullscreen exit may be recorded.</span></div>':''}<div class="toolbar"><button class="btn secondary" onclick="renderStudentHome()">Back</button>${navigator.onLine&&!state.offlinePackage?`<button class="btn secondary" onclick="downloadActivityOffline('${attr(f.formId)}',true,event)">Download offline</button>`:''}<button id="startButton" class="btn" onclick="beginStudentActivity()">${sourceOffline?'Start offline':(f.timeLimitMinutes||f.antiCheatEnabled?'Start secured activity':'Start activity')}</button></div></div></div></div>`;
+  app.innerHTML = topbar() + `<div class="course-shell"><div class="course-intro"><div class="intro-cover accent-${esc(f.accent)}"><div class="intro-icon">${esc(f.icon)}</div><div class="eyebrow" style="color:#fff;margin-top:14px">${esc(f.subject)}</div><h1 style="margin:7px 0 0;font-size:34px">${esc(f.title)}</h1></div><div class="intro-body"><div class="toolbar" style="justify-content:space-between"><span class="source-note ${sourceOffline?'offline':''}">${sourceOffline?'📴 Offline copy':'☁ Online copy'}</span>${state.offlinePackage?'<span class="offline-ready">✓ Downloaded</span>':''}</div><p style="line-height:1.7">${nl2br(f.description||'Read each question carefully and submit your work when finished.')}</p><div class="toolbar" style="margin:18px 0"><span class="chip">${esc(activityTypeLabel(f.activityType))}</span><span class="chip">${f.questions.length} questions</span>${f.timeLimitMinutes?`<span class="chip">⏱ ${f.timeLimitMinutes} minutes</span>`:'<span class="chip">No time limit</span>'}${f.antiCheatEnabled?`<span class="chip">🛡 Maximum ${f.maxViolations} violations</span>`:''}<span class="chip">Attempt ${Number(f.attemptNumber||1)}</span><span class="chip">LRN: ${esc(state.user.studentId)}</span></div>${sourceOffline?'<div class="offline-banner"><b>Offline attempt:</b> your answers, timer, and violations will be saved on this device. Submit before the offline package expires.</div>':''}${f.antiCheatEnabled?'<div class="card" style="background:#fff8ef;border-color:#f3d2a5"><b>Anti-cheating is enabled.</b><br><span class="muted">Tab switching, leaving the browser, copy/paste, right-click, restricted shortcuts, and fullscreen exit may be recorded.</span></div>':''}<div class="toolbar"><button class="btn secondary" onclick="renderStudentHome()">Back</button>${navigator.onLine&&!state.offlinePackage?`<button class="btn secondary" onclick="downloadActivityOffline('${attr(f.formId)}',true,event)">Download offline</button>`:''}<button id="startButton" class="btn" onclick="beginStudentActivity()">${sourceOffline?'Start offline':(f.timeLimitMinutes||f.antiCheatEnabled?'Start secured activity':'Start activity')}</button></div></div></div></div>`;
 }
 
 async function beginStudentActivity() {
@@ -1128,23 +1264,29 @@ function renderStudentQuestion() {
   const f = state.currentForm;
   const q = f.questions[state.currentQuestion];
   const progress = Math.round(((state.currentQuestion+1)/f.questions.length)*100);
-  app.innerHTML = topbar() + `<div class="course-shell"><div class="exam-strip"><div class="exam-status"><div><b>${esc(f.title)}</b><div class="muted" style="font-size:11px">${esc(state.user.fullName)} · ${esc(state.user.section)}${state.offlineMode?' · OFFLINE':''}</div></div><div class="toolbar"><span id="violationDisplay" class="violations">${f.antiCheatEnabled?`${state.violations.length}/${f.maxViolations} violations`:''}</span><span id="timerDisplay" class="timer">${state.deadlineAt?formatCountdown(state.deadlineAt-Date.now()):'No timer'}</span></div></div><div class="progress-meta"><span>Question ${state.currentQuestion+1} of ${f.questions.length}</span><span>${progress}%</span></div><div class="progress-track"><div class="progress-bar" style="width:${progress}%"></div></div></div><section class="question-stage"><div class="question-number">Question ${state.currentQuestion+1}</div><h2>${esc(q.question)} ${q.required?'<span class="required-note">*</span>':''}</h2>${studentAnswerField(q)}<div class="student-nav"><button class="btn secondary" onclick="previousStudentQuestion()" ${state.currentQuestion===0?'disabled':''}>Previous</button><button class="btn secondary" onclick="renderStudentReview()">Review answers</button><button class="btn" onclick="nextStudentQuestion()">${state.currentQuestion===f.questions.length-1?'Review':'Next'}</button></div></section></div>`;
+  app.innerHTML = topbar() + `<div class="course-shell exam-background"><div class="exam-strip"><div class="exam-status"><div><b>${esc(f.title)}</b><div class="muted" style="font-size:11px">${esc(state.user.fullName)} · Attempt ${Number(f.attemptNumber||1)}${state.offlineMode?' · OFFLINE':''}</div></div><div class="toolbar"><span id="violationDisplay" class="violations">${f.antiCheatEnabled?`${state.violations.length}/${f.maxViolations} violations`:''}</span><span id="timerDisplay" class="timer">${state.deadlineAt?formatCountdown(state.deadlineAt-Date.now()):'No timer'}</span></div></div><div class="progress-meta"><span>Question ${state.currentQuestion+1} of ${f.questions.length}</span><span>${progress}% complete</span></div><div class="progress-track"><div class="progress-bar" style="width:${progress}%"></div></div></div><section class="question-stage engaging-question"><div class="question-number"><span>Question ${state.currentQuestion+1}</span><span>${Number(q.points||0)} point${Number(q.points||0)===1?'':'s'}</span></div>${q.question?`<h2>${nl2br(q.question)} ${q.required?'<span class="required-note">*</span>':''}</h2>`:''}${q.imageUrl?`<div class="student-question-image"><img src="${attr(q.imageUrl)}" alt="Question image"></div>`:''}${studentAnswerField(q)}<div class="student-nav"><button class="btn secondary" onclick="previousStudentQuestion()" ${state.currentQuestion===0?'disabled':''}>← Previous</button><button class="btn secondary" onclick="renderStudentReview()">Review answers</button><button class="btn" onclick="nextStudentQuestion()">${state.currentQuestion===f.questions.length-1?'Review':'Next →'}</button></div></section></div>`;
   updateExamStatus();
 }
 
 function studentAnswerField(q) {
   const value = state.answers[q.questionId];
-  if (q.type === 'multiple_choice') return q.options.map(o=>`<label class="answer-choice"><input type="radio" name="studentAnswer" value="${attr(o)}" ${String(value)===String(o)?'checked':''} onchange="captureStudentAnswer()"><span>${esc(o)}</span></label>`).join('');
-  if (q.type === 'checkbox') return q.options.map(o=>`<label class="answer-choice"><input type="checkbox" name="studentAnswer" value="${attr(o)}" ${Array.isArray(value)&&value.includes(o)?'checked':''} onchange="captureStudentAnswer()"><span>${esc(o)}</span></label>`).join('');
-  if (q.type === 'dropdown') return `<div class="field"><select id="studentTextAnswer" onchange="captureStudentAnswer()"><option value="">Select an answer</option>${q.options.map(o=>`<option value="${attr(o)}" ${String(value)===String(o)?'selected':''}>${esc(o)}</option>`).join('')}</select></div>`;
-  if (q.type === 'paragraph') return `<div class="field"><textarea id="studentTextAnswer" oninput="captureStudentAnswer()">${esc(value||'')}</textarea></div>`;
-  return `<div class="field"><input id="studentTextAnswer" value="${attr(value||'')}" oninput="captureStudentAnswer()"></div>`;
+  const images=Array.isArray(q.optionImages)?q.optionImages:[];
+  if (q.type === 'multiple_choice') return `<div class="student-choice-grid">${q.options.map((o,index)=>studentChoiceCard(q,o,images[index],index,'radio',String(value)===String(o))).join('')}</div>`;
+  if (q.type === 'checkbox') return `<div class="student-choice-grid">${q.options.map((o,index)=>studentChoiceCard(q,o,images[index],index,'checkbox',Array.isArray(value)&&value.includes(o))).join('')}</div>`;
+  if (q.type === 'dropdown' && images.some(Boolean)) return `<div class="student-choice-grid">${q.options.map((o,index)=>studentChoiceCard(q,o,images[index],index,'radio',String(value)===String(o))).join('')}</div>`;
+  if (q.type === 'dropdown') return `<div class="field"><select id="studentTextAnswer" onchange="captureStudentAnswer()"><option value="">Select an answer</option>${q.options.map((o,index)=>`<option value="${attr(o)}" ${String(value)===String(o)?'selected':''}>${String.fromCharCode(65+index)}. ${esc(o)}</option>`).join('')}</select></div>`;
+  if (q.type === 'paragraph') return `<div class="field"><textarea id="studentTextAnswer" placeholder="Write your answer here…" oninput="captureStudentAnswer()">${esc(value||'')}</textarea></div>`;
+  return `<div class="field"><input id="studentTextAnswer" value="${attr(value||'')}" placeholder="Type your answer" oninput="captureStudentAnswer()"></div>`;
+}
+
+function studentChoiceCard(q,text,imageUrl,index,inputType,checked) {
+  return `<label class="answer-choice visual-choice ${checked?'selected':''}"><input type="${inputType}" name="studentAnswer" value="${attr(text)}" ${checked?'checked':''} onchange="captureStudentAnswer();renderStudentQuestion()"><span class="choice-letter">${String.fromCharCode(65+index)}</span><span class="visual-choice-body">${imageUrl?`<img src="${attr(imageUrl)}" alt="Choice ${index+1}">`:''}<b>${esc(text)}</b></span></label>`;
 }
 
 function captureStudentAnswer() {
   const q = state.currentForm.questions[state.currentQuestion];
   if (q.type === 'checkbox') state.answers[q.questionId] = [...document.querySelectorAll('input[name="studentAnswer"]:checked')].map(x=>x.value);
-  else if (q.type === 'multiple_choice') state.answers[q.questionId] = document.querySelector('input[name="studentAnswer"]:checked')?.value || '';
+  else if (q.type === 'multiple_choice' || (q.type === 'dropdown' && document.querySelector('input[name="studentAnswer"]'))) state.answers[q.questionId] = document.querySelector('input[name="studentAnswer"]:checked')?.value || '';
   else state.answers[q.questionId] = document.getElementById('studentTextAnswer')?.value || '';
   saveLocalAttempt();
 }
@@ -1172,7 +1314,7 @@ function previousStudentQuestion() {
 function renderStudentReview() {
   captureStudentAnswer();
   const requiredMissing = state.currentForm.questions.filter(q=>q.required&&!hasAnswer(q));
-  app.innerHTML = topbar() + `<div class="course-shell"><div class="exam-strip"><div class="exam-status"><b>Review your answers</b><div class="toolbar"><span id="violationDisplay" class="violations">${state.currentForm.antiCheatEnabled?`${state.violations.length}/${state.currentForm.maxViolations} violations`:''}</span><span id="timerDisplay" class="timer">${state.deadlineAt?formatCountdown(state.deadlineAt-Date.now()):'No timer'}</span></div></div></div><div class="card"><div class="section-head"><div><div class="eyebrow">Before submission</div><h2>Answer summary</h2></div></div>${state.currentForm.questions.map((q,i)=>`<div class="review-item"><div><b>${i+1}. ${esc(trimText(q.question,90))}</b><div class="muted">${esc(formatAnswer(state.answers[q.questionId]))}</div></div><button class="btn secondary small" onclick="jumpToQuestion(${i})">${hasAnswer(q)?'<span class="answered">Answered</span>':'<span class="unanswered">Missing</span>'}</button></div>`).join('')}<div class="toolbar" style="justify-content:flex-end;margin-top:18px"><button class="btn secondary" onclick="jumpToQuestion(${state.currentQuestion})">Continue editing</button><button id="submitActivityButton" class="btn good" onclick="submitStudentActivity(false,'manual')" ${requiredMissing.length?'disabled':''}>Submit activity</button></div>${requiredMissing.length?`<p class="required-note" style="text-align:right">Answer all required questions before submitting.</p>`:''}</div></div>`;
+  app.innerHTML = topbar() + `<div class="course-shell"><div class="exam-strip"><div class="exam-status"><b>Review your answers</b><div class="toolbar"><span id="violationDisplay" class="violations">${state.currentForm.antiCheatEnabled?`${state.violations.length}/${state.currentForm.maxViolations} violations`:''}</span><span id="timerDisplay" class="timer">${state.deadlineAt?formatCountdown(state.deadlineAt-Date.now()):'No timer'}</span></div></div></div><div class="card"><div class="section-head"><div><div class="eyebrow">Before submission</div><h2>Answer summary</h2></div></div>${state.currentForm.questions.map((q,i)=>`<div class="review-item"><div><b>${i+1}. ${esc(trimText(q.question||'Image question',90))}</b><div class="muted">${esc(formatAnswer(state.answers[q.questionId]))}</div></div><button class="btn secondary small" onclick="jumpToQuestion(${i})">${hasAnswer(q)?'<span class="answered">Answered</span>':'<span class="unanswered">Missing</span>'}</button></div>`).join('')}<div class="toolbar" style="justify-content:flex-end;margin-top:18px"><button class="btn secondary" onclick="jumpToQuestion(${state.currentQuestion})">Continue editing</button><button id="submitActivityButton" class="btn good" onclick="submitStudentActivity(false,'manual')" ${requiredMissing.length?'disabled':''}>Submit activity</button></div>${requiredMissing.length?`<p class="required-note" style="text-align:right">Answer all required questions before submitting.</p>`:''}</div></div>`;
   updateExamStatus();
 }
 
@@ -1292,10 +1434,16 @@ async function finishSuccessfulSubmission() {
 }
 
 function renderStudentResult(result) {
+  const level=performanceLevel(result.percentage===null?null:Number(result.percentage));
   const angle=result.percentage===null?360:Math.round((result.percentage/100)*360);
   resetExamSession(false);
-  app.innerHTML=topbar()+`<div class="course-shell"><div class="card result-card"><div class="result-ring" style="--score-angle:${angle}deg"><strong>${result.percentage===null?'✓':result.percentage+'%'}</strong></div><div class="eyebrow">Submitted</div><h1>${esc(result.title)}</h1><p class="muted">${esc(result.message)}</p>${result.score!==null?`<h2>${result.score} / ${result.totalPoints}</h2>`:''}${result.violationCount?`<p class="required-note">Recorded violations: ${result.violationCount}</p>`:''}<button class="btn" onclick="renderStudentHome()">Return to dashboard</button></div></div>`;
+  app.innerHTML=topbar()+`<div class="course-shell result-celebration"><div class="celebration-shape one"></div><div class="celebration-shape two"></div><div class="card result-card engaging-result"><div class="result-emoji">${level.emoji}</div><div class="result-ring result-${level.kind}" style="--score-angle:${angle}deg"><strong>${result.percentage===null?'✓':result.percentage+'%'}</strong></div><div class="eyebrow">Attempt ${Number(result.attemptNumber||1)} submitted</div><h1>${esc(result.title)}</h1><h2 class="performance-title ${level.kind}">${esc(level.label)}</h2><p class="result-message">${esc(result.percentage===null?result.message:level.message)}</p>${result.score!==null?`<div class="student-result-stats"><div><span>Score</span><strong>${result.score} / ${result.totalPoints}</strong></div><div><span>Time</span><strong>${formatDuration(result.durationSeconds)}</strong></div><div><span>Security</span><strong>${result.violationCount} violation${result.violationCount===1?'':'s'}</strong></div></div>`:`<div class="student-result-stats"><div><span>Status</span><strong>Submitted</strong></div><div><span>Time</span><strong>${formatDuration(result.durationSeconds)}</strong></div></div>`}${result.autoSubmitted?`<div class="offline-banner"><b>Automatic submission:</b> ${esc(formatSubmissionReason(result.submissionReason))}</div>`:''}<button class="btn" onclick="studentSignOutAfterAssessment()">Done</button></div></div>`;
+  launchConfetti();
 }
+
+async function studentSignOutAfterAssessment(){try{await run('logout',state.token);}catch(error){} clearSession(); renderLogin();}
+
+function launchConfetti(){const host=document.querySelector('.result-celebration');if(!host)return;for(let i=0;i<24;i++){const piece=document.createElement('i');piece.className='confetti-piece';piece.style.left=Math.random()*100+'%';piece.style.animationDelay=(Math.random()*.8)+'s';piece.style.transform=`rotate(${Math.random()*180}deg)`;host.appendChild(piece);setTimeout(()=>piece.remove(),3200);}}
 
 function renderQueuedResult(title, violationCount) {
   clearLocalAttempt();
@@ -1387,6 +1535,7 @@ async function downloadActivityOffline(formId, reopen=false, evt=null) {
   if (original) { original.disabled=true; original.textContent='Downloading…'; }
   try {
     const pkg = await run('prepareOfflineActivity',state.token,formId);
+    pkg.form = await hydrateOfflineImages(pkg.form);
     await idbPut('packages',{
       id:packageKey(state.user.userId,formId),
       userId:state.user.userId,
@@ -1403,6 +1552,22 @@ async function downloadActivityOffline(formId, reopen=false, evt=null) {
     return renderStudentHome(state.forms.map(({offlineReady,offlineExpiresAt,pendingSync,...f})=>f));
   } catch(error) { toast(error.message,true); if(original){original.disabled=false;original.textContent='Download offline';} }
 }
+
+async function hydrateOfflineImages(form) {
+  const copy=JSON.parse(JSON.stringify(form));
+  for(const q of copy.questions||[]){
+    if(q.imageUrl) q.imageUrl=await cacheableImageDataUrl(q.imageUrl);
+    if(Array.isArray(q.optionImages)){
+      for(let i=0;i<q.optionImages.length;i++) if(q.optionImages[i]) q.optionImages[i]=await cacheableImageDataUrl(q.optionImages[i]);
+    }
+  }
+  return copy;
+}
+async function cacheableImageDataUrl(url){
+  if(!url||String(url).startsWith('data:'))return url;
+  try{const response=await fetch('/api/image-proxy?url='+encodeURIComponent(url),{cache:'no-store'});if(!response.ok)throw new Error('Image download failed');const blob=await response.blob();return await blobToDataUrl(blob);}catch(error){return url;}
+}
+function blobToDataUrl(blob){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob);});}
 
 async function queueStudentSubmission(payload) {
   payload.offlineQueuedAt = payload.offlineQueuedAt || Date.now();

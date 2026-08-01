@@ -15,7 +15,8 @@ const APP = {
     attempts: 'Attempts',
     formStats: 'FormStats',
     studentProgress: 'StudentProgress',
-    settings: 'Settings'
+    settings: 'Settings',
+    reattempts: 'Reattempts'
   },
   headers: {
     Users: [
@@ -37,7 +38,7 @@ const APP = {
     ],
     Questions: [
       'FormID', 'QuestionID', 'Order', 'Type', 'Question',
-      'Required', 'OptionsJSON', 'AnswerJSON', 'Points'
+      'Required', 'OptionsJSON', 'AnswerJSON', 'Points', 'ImageURL', 'OptionImagesJSON'
     ],
     Responses: [
       'Timestamp', 'FormID', 'ResponseID', 'StudentID', 'StudentName',
@@ -45,12 +46,12 @@ const APP = {
       'Percentage', 'DurationSeconds', 'AttemptToken', 'ViolationCount',
       'ViolationDetailsJSON', 'AutoSubmitted', 'SubmissionReason',
       'SubmittedByUserID', 'ClientSubmissionID', 'OfflineMode',
-      'OfflineQueuedAt', 'SyncedAt'
+      'OfflineQueuedAt', 'SyncedAt', 'AttemptNumber'
     ],
     Attempts: [
       'AttemptToken', 'FormID', 'StudentID', 'StudentName', 'Section',
       'StartedAt', 'DeadlineAt', 'Status', 'SubmittedAt', 'UserID',
-      'PreparedAt', 'PermitExpiresAt', 'OfflineStartedAt', 'Mode'
+      'PreparedAt', 'PermitExpiresAt', 'OfflineStartedAt', 'Mode', 'AttemptNumber'
     ],
     FormStats: [
       'FormID', 'ResponseCount', 'ScoredCount', 'PercentageSum',
@@ -62,6 +63,10 @@ const APP = {
     ],
     Settings: [
       'Key', 'Value', 'UpdatedAt'
+    ],
+    Reattempts: [
+      'FormID', 'UserID', 'StudentID', 'Allowance', 'GrantedAt',
+      'GrantedByUserID', 'GrantedByName', 'UpdatedAt'
     ]
   }
 };
@@ -108,6 +113,7 @@ function doPost(e) {
       listUsersPage: listUsersPage,
       saveUser: saveUser,
       bulkImportStudents: bulkImportStudents,
+      uploadQuestionImage: uploadQuestionImage,
       resetUserPassword: resetUserPassword,
       setUserStatus: setUserStatus,
       getAdminSettings: getAdminSettings,
@@ -119,6 +125,7 @@ function doPost(e) {
       deleteForm: deleteForm,
       getResponses: getResponses,
       getResponsesPage: getResponsesPage,
+      grantReattempt: grantReattempt,
       listPublishedForms: listPublishedForms,
       getPublishedForm: getPublishedForm,
       prepareOfflineActivity: prepareOfflineActivity,
@@ -164,6 +171,7 @@ function setupApp() {
   migrateExistingOwnership_(ss, admin);
   ensureAssessmentCodes_(ss);
   rebuildQuestionCounts_(ss);
+  rebuildAttemptNumbers_(ss);
   rebuildFormStats_(ss);
   rebuildStudentProgress_(ss);
   cleanupExpiredSessions_();
@@ -408,9 +416,9 @@ function loginAssessment(assessmentCode, lrn) {
     throw new Error('This assessment is not assigned to your section.');
   }
 
-  var progress = getStudentProgressMap_(user);
-  if (toBool_(form.LimitOneResponse) && progress[String(form.FormID)]) {
-    throw new Error('You have already submitted this assessment.');
+  var access = getAttemptAccess_(user, form);
+  if (!access.allowed) {
+    throw new Error('You have already submitted this assessment. Ask your teacher to allow a re-attempt.');
   }
 
   if (toBool_(user.MustChangePassword)) {
@@ -844,6 +852,147 @@ function setUserStatus(sessionToken, userId, status) {
   return { ok: true };
 }
 
+
+function uploadQuestionImage(sessionToken, payload) {
+  requireSession_(sessionToken, ['admin', 'teacher']);
+  payload = payload || {};
+  var dataUrl = String(payload.dataUrl || '');
+  var match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,(.+)$/i);
+  if (!match) throw new Error('Select a valid PNG, JPG, WEBP, or GIF image.');
+  var bytes = Utilities.base64Decode(match[2]);
+  if (bytes.length > 4 * 1024 * 1024) throw new Error('The compressed image must be smaller than 4 MB.');
+  var mime = match[1].toLowerCase().replace('image/jpg', 'image/jpeg');
+  var extension = mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : mime === 'image/gif' ? '.gif' : '.jpg';
+  var cleanName = String(payload.fileName || 'question-image').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/\.(png|jpe?g|webp|gif)$/i, '');
+  var blob = Utilities.newBlob(bytes, mime, cleanName + '-' + Date.now() + extension);
+  var folder = getOrCreateImageFolder_();
+  var file = folder.createFile(blob);
+  try {
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  } catch (error) {
+    file.setTrashed(true);
+    throw new Error('Your Google Workspace does not allow public image links. Ask the administrator to allow anyone-with-link sharing, or use a personal Google account for the app backend.');
+  }
+  return {
+    ok: true,
+    fileId: file.getId(),
+    url: 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(file.getId()) + '&sz=w1600'
+  };
+}
+
+function getOrCreateImageFolder_() {
+  var props = PropertiesService.getScriptProperties();
+  var existingId = props.getProperty('QUESTION_IMAGE_FOLDER_ID');
+  if (existingId) {
+    try { return DriveApp.getFolderById(existingId); } catch (error) {}
+  }
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var name = 'SenseLearn Question Images - ' + String(ss.getName() || 'Classroom').slice(0, 80);
+  var folder = DriveApp.createFolder(name);
+  props.setProperty('QUESTION_IMAGE_FOLDER_ID', folder.getId());
+  return folder;
+}
+
+function grantReattempt(sessionToken, formId, studentId) {
+  var auth = requireSession_(sessionToken, ['admin', 'teacher']);
+  var form = getFormData_(String(formId || '').trim(), false);
+  requireFormPermission_(auth.user, form);
+  var student = findStudentByLrn_(studentId);
+  if (!student) throw new Error('Student account was not found.');
+
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.reattempts);
+  var recordRow = findReattemptRow_(sheet, form.formId, student);
+  var current = recordRow ? rowObject_(sheet, recordRow) : null;
+  var allowance = Number(current && current.Allowance || 0) + 1;
+  var object = {
+    FormID: form.formId,
+    UserID: student.UserID,
+    StudentID: student.StudentID,
+    Allowance: allowance,
+    GrantedAt: new Date(),
+    GrantedByUserID: auth.user.UserID,
+    GrantedByName: auth.user.FullName,
+    UpdatedAt: new Date()
+  };
+  if (recordRow) writeObjectRow_(sheet, recordRow, object);
+  else appendObject_(sheet, object);
+  revokeScopedStudentSessions_(student.UserID, form.formId);
+  CacheService.getScriptCache().remove('student_progress_' + student.UserID);
+  CacheService.getScriptCache().remove('published_' + student.UserID + '_' + form.formId + '_' + getVersion_('FORMS_VERSION'));
+  return {
+    ok: true,
+    allowance: allowance,
+    message: 'One additional attempt is now available for ' + student.FullName + '.'
+  };
+}
+
+function findStudentByLrn_(studentId) {
+  var clean = normalizeLrn_(studentId);
+  if (!clean) return null;
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  return sheetObjects_(sheet).find(function(user) {
+    return normalize_(user.Role) === 'student' && normalizeLrn_(user.StudentID) === clean;
+  }) || null;
+}
+
+function findReattemptRow_(sheet, formId, user) {
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  for (var row = 2; row <= sheet.getLastRow(); row += 1) {
+    var record = rowObject_(sheet, row);
+    if (String(record.FormID || '') !== String(formId || '')) continue;
+    var sameUser = record.UserID && String(record.UserID) === String(user.UserID);
+    var sameLrn = normalizeLrn_(record.StudentID) === normalizeLrn_(user.StudentID);
+    if (sameUser || sameLrn) return row;
+  }
+  return 0;
+}
+
+function getReattemptAllowance_(formId, user) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.reattempts);
+  if (!sheet || sheet.getLastRow() < 2) return 0;
+  var match = sheetObjects_(sheet).find(function(record) {
+    return String(record.FormID || '') === String(formId || '') &&
+      ((record.UserID && String(record.UserID) === String(user.UserID || user.userId)) ||
+       normalizeLrn_(record.StudentID) === normalizeLrn_(user.StudentID || user.studentId));
+  });
+  return Math.max(0, Number(match && match.Allowance || 0));
+}
+
+function getAttemptAccess_(user, form, forceFresh, suppliedProgress) {
+  var progress = suppliedProgress || getStudentProgressMap_(user, Boolean(forceFresh));
+  var item = progress[String(form.FormID || form.formId)] || null;
+  var submissionCount = item ? Math.max(1, Number(item.attemptCount || 1)) : 0;
+  var limitOne = toBool_(form.LimitOneResponse !== undefined ? form.LimitOneResponse : form.limitOneResponse);
+  var allowance = limitOne ? getReattemptAllowance_(String(form.FormID || form.formId), user) : 999999;
+  var maxAttempts = limitOne ? 1 + allowance : null;
+  return {
+    allowed: !limitOne || submissionCount < maxAttempts,
+    submissionCount: submissionCount,
+    allowance: allowance,
+    maxAttempts: maxAttempts,
+    nextAttemptNumber: submissionCount + 1,
+    remaining: limitOne ? Math.max(0, maxAttempts - submissionCount) : null
+  };
+}
+
+function revokeScopedStudentSessions_(userId, formId) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.sessions);
+  if (!sheet || sheet.getLastRow() < 2) return;
+  sheetObjects_(sheet).forEach(function(session) {
+    if (String(session.UserID || '') !== String(userId || '')) return;
+    if (String(session.AccessFormID || '') !== String(formId || '')) return;
+    var row = findObjectRow_(sheet, 'SessionTokenHash', session.SessionTokenHash);
+    if (row) writeObjectRow_(sheet, row, { Status: 'revoked' });
+    clearAuthCacheByHash_(String(session.SessionTokenHash || ''));
+  });
+}
+
+function safeImageUrl_(value) {
+  var url = String(value || '').trim();
+  if (!url) return '';
+  return /^https:\/\//i.test(url) ? url : '';
+}
+
 // -----------------------------------------------------------------------------
 // Activities: administrators can access all; teachers access their own
 // -----------------------------------------------------------------------------
@@ -1035,7 +1184,8 @@ function getResponsesPage(sessionToken, formId, page, pageSize, query) {
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var responsesSheet = ss.getSheetByName(APP.sheets.responses);
-  var rowNumbers = getResponseRowNumbersForForm_(responsesSheet, cleanFormId).reverse();
+  var allRowNumbers = getResponseRowNumbersForForm_(responsesSheet, cleanFormId).reverse();
+  var rowNumbers = allRowNumbers.slice();
   var q = normalize_(query);
 
   if (q) {
@@ -1049,18 +1199,62 @@ function getResponsesPage(sessionToken, formId, page, pageSize, query) {
   var total = rowNumbers.length;
   var totalPages = Math.max(1, Math.ceil(total / size));
   var currentPage = Math.min(totalPages, Math.max(1, Number(page || 1)));
+  var studentColumn = headerMap_(responsesSheet).StudentID;
+  var allStudentValues = responsesSheet.getLastRow() > 1 && studentColumn
+    ? responsesSheet.getRange(2, studentColumn, responsesSheet.getLastRow() - 1, 1).getValues()
+    : [];
+  var attemptCounts = {};
+  var latestRowByStudent = {};
+  allRowNumbers.forEach(function(rowNumber) {
+    var studentKey = normalizeLrn_(allStudentValues[rowNumber - 2] && allStudentValues[rowNumber - 2][0]);
+    if (!studentKey) return;
+    attemptCounts[studentKey] = (attemptCounts[studentKey] || 0) + 1;
+    latestRowByStudent[studentKey] = Math.max(latestRowByStudent[studentKey] || 0, rowNumber);
+  });
+  var reattemptMap = {};
+  sheetObjects_(ss.getSheetByName(APP.sheets.reattempts)).forEach(function(record) {
+    if (String(record.FormID || '') !== cleanFormId) return;
+    reattemptMap[normalizeLrn_(record.StudentID)] = Math.max(0, Number(record.Allowance || 0));
+  });
+
   var selectedRows = rowNumbers.slice((currentPage - 1) * size, currentPage * size);
-  var rows = readObjectRows_(responsesSheet, selectedRows).map(responseRowForClient_);
+  var rows = readObjectRows_(responsesSheet, selectedRows).map(function(row, index) {
+    var client = responseRowForClient_(row);
+    var key = normalizeLrn_(row.StudentID);
+    var allowance = reattemptMap[key] || 0;
+    var count = attemptCounts[key] || 1;
+    client.attemptCount = count;
+    client.reattemptAllowance = allowance;
+    client.reattemptRemaining = form.limitOneResponse ? Math.max(0, 1 + allowance - count) : null;
+    client.isLatestAttempt = selectedRows[index] === latestRowByStudent[key];
+    return client;
+  });
 
   var statsSheet = ss.getSheetByName(APP.sheets.formStats);
   var statsRow = findObjectRow_(statsSheet, 'FormID', cleanFormId);
   var stat = statsRow ? rowObject_(statsSheet, statsRow) : {};
+  var uniqueStudents = Object.keys(attemptCounts).length;
+  var percentageColumn = headerMap_(responsesSheet).Percentage;
+  var allPercentageValues = responsesSheet.getLastRow() > 1 && percentageColumn
+    ? responsesSheet.getRange(2, percentageColumn, responsesSheet.getLastRow() - 1, 1).getValues()
+    : [];
+  var bands = { excellent: 0, proficient: 0, developing: 0, needsSupport: 0 };
+  allRowNumbers.forEach(function(rowNumber) {
+    var value = Number(allPercentageValues[rowNumber - 2] && allPercentageValues[rowNumber - 2][0]);
+    if (!isFinite(value)) return;
+    if (value >= 90) bands.excellent += 1;
+    else if (value >= 75) bands.proficient += 1;
+    else if (value >= 60) bands.developing += 1;
+    else bands.needsSupport += 1;
+  });
   var summary = {
     responseCount: Number(stat.ResponseCount || total || 0),
+    uniqueStudents: uniqueStudents,
     averagePercentage: Number(stat.ScoredCount || 0) > 0 ? Math.round(Number(stat.AveragePercentage || 0)) : null,
     highestPercentage: Number(stat.ScoredCount || 0) > 0 ? Math.round(Number(stat.HighestPercentage || 0)) : null,
     lowestPercentage: Number(stat.ScoredCount || 0) > 0 ? Math.round(Number(stat.LowestPercentage || 0)) : null,
-    averageDurationSeconds: Number(stat.AverageDurationSeconds || 0)
+    averageDurationSeconds: Number(stat.AverageDurationSeconds || 0),
+    performanceBands: bands
   };
 
   return {
@@ -1121,6 +1315,7 @@ function responseRowForClient_(r) {
     offlineMode: toBool_(r.OfflineMode),
     offlineQueuedAt: formatDate_(r.OfflineQueuedAt),
     syncedAt: formatDate_(r.SyncedAt),
+    attemptNumber: Math.max(1, Number(r.AttemptNumber || 1)),
     answers: safeJson_(r.AnswersJSON, {})
   };
 }
@@ -1147,6 +1342,7 @@ function listPublishedForms(sessionToken) {
 
   var result = forms.map(function(r) {
     var latest = progress[String(r.FormID)] || null;
+    var access = getAttemptAccess_(auth.user, r, false, progress);
     return {
       formId: r.FormID,
       title: r.Title,
@@ -1165,7 +1361,10 @@ function listPublishedForms(sessionToken) {
       questionCount: Number(r.QuestionCount || 0),
       updatedAt: formatDate_(r.UpdatedAt || r.CreatedAt),
       updatedAtMs: new Date(r.UpdatedAt || r.CreatedAt || 0).getTime(),
-      completed: Boolean(latest),
+      completed: Boolean(latest) && !access.allowed,
+      reattemptAvailable: Boolean(latest) && access.allowed,
+      attemptCount: access.submissionCount,
+      maxAttempts: access.maxAttempts,
       lastScore: latest && Number(latest.totalPoints || 0) > 0 ? Number(latest.score || 0) : null,
       lastTotal: latest && Number(latest.totalPoints || 0) > 0 ? Number(latest.totalPoints || 0) : null,
       lastPercentage: latest && Number(latest.totalPoints || 0) > 0 ? Math.round(Number(latest.percentage || 0)) : null,
@@ -1184,7 +1383,12 @@ function getPublishedForm(sessionToken, formId) {
   if (!data) throw new Error('Learning activity not found.');
   if (data.status !== 'published') throw new Error('This activity is not accepting responses.');
   if (!studentCanAccessForm_(auth.user, data)) throw new Error('This activity is not assigned to your section.');
-  return publicStudentForm_(data);
+  var access = getAttemptAccess_(auth.user, data);
+  if (!access.allowed) throw new Error('You have already completed this activity. Ask your teacher to allow a re-attempt.');
+  var publicForm = publicStudentForm_(data);
+  publicForm.attemptNumber = access.nextAttemptNumber;
+  publicForm.maxAttempts = access.maxAttempts;
+  return publicForm;
 }
 
 function publicStudentForm_(data) {
@@ -1198,8 +1402,10 @@ function publicStudentForm_(data) {
       order: q.order,
       type: q.type,
       question: q.question,
+      imageUrl: q.imageUrl || '',
       required: q.required,
       options: q.options,
+      optionImages: q.optionImages || [],
       points: q.points
     };
   });
@@ -1218,9 +1424,9 @@ function prepareOfflineActivity(sessionToken, formId) {
   if (!studentId) throw new Error('Your student record has no LRN.');
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var progress = getStudentProgressMap_(student);
-  if (form.limitOneResponse && progress[form.formId]) {
-    throw new Error('You have already completed this activity.');
+  var access = getAttemptAccess_(student, form);
+  if (!access.allowed) {
+    throw new Error('You have already completed this activity. Ask your teacher to allow a re-attempt.');
   }
 
   var attemptsSheet = ss.getSheetByName(APP.sheets.attempts);
@@ -1259,7 +1465,8 @@ function prepareOfflineActivity(sessionToken, formId) {
       PreparedAt: new Date(issuedAt),
       PermitExpiresAt: new Date(expiresAt),
       OfflineStartedAt: '',
-      Mode: 'offline_prepared'
+      Mode: 'offline_prepared',
+      AttemptNumber: access.nextAttemptNumber
     });
   }
 
@@ -1277,7 +1484,7 @@ function prepareOfflineActivity(sessionToken, formId) {
   return {
     ok: true,
     packageVersion: 1,
-    form: publicStudentForm_(form),
+    form: Object.assign(publicStudentForm_(form), { attemptNumber: access.nextAttemptNumber, maxAttempts: access.maxAttempts }),
     attemptToken: attemptToken,
     permit: permit,
     preparedAt: issuedAt,
@@ -1303,8 +1510,10 @@ function offlineFormFingerprint_(form) {
         order: q.order,
         type: q.type,
         question: q.question,
+        imageUrl: q.imageUrl || '',
         required: q.required,
         options: q.options,
+        optionImages: q.optionImages || [],
         answer: q.answer,
         points: q.points
       };
@@ -1358,9 +1567,9 @@ function beginAttempt(sessionToken, formId) {
   if (!studentId) throw new Error('Your student record has no LRN. Ask the administrator to update it.');
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var progress = getStudentProgressMap_(student);
-  if (form.limitOneResponse && progress[form.formId]) {
-    throw new Error('You have already completed this activity.');
+  var access = getAttemptAccess_(student, form);
+  if (!access.allowed) {
+    throw new Error('You have already completed this activity. Ask your teacher to allow a re-attempt.');
   }
 
   var attemptsSheet = ss.getSheetByName(APP.sheets.attempts);
@@ -1382,7 +1591,8 @@ function beginAttempt(sessionToken, formId) {
         ok: true,
         attemptToken: existingStarted.AttemptToken,
         startedAt: new Date(existingStarted.StartedAt).getTime(),
-        deadlineAt: oldDeadline ? oldDeadline.getTime() : null
+        deadlineAt: oldDeadline ? oldDeadline.getTime() : null,
+        attemptNumber: Number(existingStarted.AttemptNumber || access.nextAttemptNumber)
       };
     }
   }
@@ -1403,7 +1613,8 @@ function beginAttempt(sessionToken, formId) {
       StartedAt: now,
       DeadlineAt: deadlineAt,
       Status: 'started',
-      Mode: 'online_started'
+      Mode: 'online_started',
+      AttemptNumber: access.nextAttemptNumber
     });
   } else {
     appendObject_(attemptsSheet, {
@@ -1420,7 +1631,8 @@ function beginAttempt(sessionToken, formId) {
       PreparedAt: '',
       PermitExpiresAt: '',
       OfflineStartedAt: '',
-      Mode: 'online_started'
+      Mode: 'online_started',
+      AttemptNumber: access.nextAttemptNumber
     });
   }
 
@@ -1428,7 +1640,8 @@ function beginAttempt(sessionToken, formId) {
     ok: true,
     attemptToken: attemptToken,
     startedAt: now.getTime(),
-    deadlineAt: deadlineAt ? deadlineAt.getTime() : null
+    deadlineAt: deadlineAt ? deadlineAt.getTime() : null,
+    attemptNumber: access.nextAttemptNumber
   };
 }
 
@@ -1465,7 +1678,10 @@ function submitResponse(sessionToken, payload) {
   if (duplicate && responseBelongsToUser_(duplicate, auth.user)) {
     return responseResultFromRow_(form, duplicate, true);
   }
-  var studentProgress = getStudentProgressMap_(auth.user);
+  var attemptAccess = getAttemptAccess_(auth.user, form);
+  if (!attemptAccess.allowed) {
+    throw new Error('You have already completed this activity. Ask your teacher to allow a re-attempt.');
+  }
 
   var durationSeconds = clientDurationSeconds;
   var attemptRow = 0;
@@ -1526,9 +1742,6 @@ function submitResponse(sessionToken, payload) {
     throw new Error('This activity is no longer accepting responses.');
   }
 
-  if (form.limitOneResponse && studentProgress[form.formId]) {
-    throw new Error('You have already completed this activity.');
-  }
 
   var answers = payload.answers || {};
   var missing = [];
@@ -1561,10 +1774,11 @@ function submitResponse(sessionToken, payload) {
     if (freshDuplicate && responseBelongsToUser_(freshDuplicate, auth.user)) {
       return responseResultFromRow_(form, freshDuplicate, true);
     }
-    var freshProgress = getStudentProgressMap_(auth.user, true);
-    if (form.limitOneResponse && freshProgress[form.formId]) {
-      throw new Error('You have already completed this activity.');
+    var freshAccess = getAttemptAccess_(auth.user, form, true);
+    if (!freshAccess.allowed) {
+      throw new Error('You have already completed this activity. Ask your teacher to allow a re-attempt.');
     }
+    var attemptNumber = freshAccess.nextAttemptNumber;
 
     var submittedAt = new Date();
     appendObject_(responseSheet, {
@@ -1588,10 +1802,11 @@ function submitResponse(sessionToken, payload) {
       ClientSubmissionID: clientSubmissionId,
       OfflineMode: offlineMode,
       OfflineQueuedAt: offlineQueuedAt,
-      SyncedAt: syncedAt
+      SyncedAt: syncedAt,
+      AttemptNumber: attemptNumber
     });
     if (attemptRow) {
-      var attemptUpdate = { Status: 'submitted', SubmittedAt: submittedAt };
+      var attemptUpdate = { Status: 'submitted', SubmittedAt: submittedAt, AttemptNumber: attemptNumber };
       if (offlineMode) {
         attemptUpdate.OfflineStartedAt = new Date(Number(payload.offlineStartedAt));
         attemptUpdate.StartedAt = new Date(Number(payload.offlineStartedAt));
@@ -1608,7 +1823,8 @@ function submitResponse(sessionToken, payload) {
       score: score,
       totalPoints: totalPoints,
       percentage: totalPoints > 0 ? percentage : null,
-      completedAt: submittedAt.getTime()
+      completedAt: submittedAt.getTime(),
+      attemptCount: attemptNumber
     });
     touchVersion_('RESPONSES_VERSION');
   } finally {
@@ -1634,6 +1850,8 @@ function submitResponse(sessionToken, payload) {
     autoSubmitted: forcedSubmission,
     submissionReason: submissionReason,
     violationCount: violations.length,
+    durationSeconds: durationSeconds,
+    attemptNumber: attemptNumber,
     offlineMode: offlineMode,
     duplicate: false
   };
@@ -1654,6 +1872,8 @@ function responseResultFromRow_(form, row, duplicate) {
     autoSubmitted: toBool_(row.AutoSubmitted),
     submissionReason: String(row.SubmissionReason || 'manual'),
     violationCount: Number(row.ViolationCount || 0),
+    durationSeconds: Number(row.DurationSeconds || 0),
+    attemptNumber: Math.max(1, Number(row.AttemptNumber || 1)),
     offlineMode: toBool_(row.OfflineMode),
     duplicate: Boolean(duplicate)
   };
@@ -1662,6 +1882,23 @@ function responseResultFromRow_(form, row, duplicate) {
 // -----------------------------------------------------------------------------
 // Data helpers
 // -----------------------------------------------------------------------------
+
+function rebuildAttemptNumbers_(ss) {
+  var sheet = ss.getSheetByName(APP.sheets.responses);
+  if (!sheet || sheet.getLastRow() < 2) return;
+  var headers = headerMap_(sheet);
+  if (!headers.AttemptNumber) return;
+  var rows = sheetObjects_(sheet).map(function(item, index) { item.__row = index + 2; return item; });
+  rows.sort(function(a, b) { return new Date(a.Timestamp || 0) - new Date(b.Timestamp || 0); });
+  var counts = {};
+  rows.forEach(function(item) {
+    var key = String(item.FormID || '') + '|' + normalizeLrn_(item.StudentID);
+    counts[key] = (counts[key] || 0) + 1;
+    if (Number(item.AttemptNumber || 0) !== counts[key]) {
+      sheet.getRange(item.__row, headers.AttemptNumber).setValue(counts[key]);
+    }
+  });
+}
 
 function rebuildQuestionCounts_(ss) {
   var formsSheet = ss.getSheetByName(APP.sheets.forms);
@@ -1797,30 +2034,30 @@ function rebuildStudentProgress_(ss) {
   var usersByStudentId = {};
   sheetObjects_(usersSheet).forEach(function(user) {
     if (normalize_(user.Role) === 'student' && user.StudentID) {
-      usersByStudentId[normalize_(user.StudentID)] = user;
+      usersByStudentId[normalizeLrn_(user.StudentID)] = user;
     }
   });
 
   var grouped = {};
   sheetObjects_(responsesSheet).forEach(function(response) {
     var userId = String(response.SubmittedByUserID || '');
-    var user = userId ? null : usersByStudentId[normalize_(response.StudentID)];
+    var user = userId ? null : usersByStudentId[normalizeLrn_(response.StudentID)];
     if (!userId && user) userId = String(user.UserID || '');
     if (!userId) return;
     var formId = String(response.FormID || '');
     if (!formId) return;
     if (!grouped[userId]) grouped[userId] = { studentId: response.StudentID || (user && user.StudentID) || '', progress: {} };
-    var existing = grouped[userId].progress[formId];
+    var existing = grouped[userId].progress[formId] || { attemptCount: 0, completedAt: 0 };
+    existing.attemptCount = Number(existing.attemptCount || 0) + 1;
     var timestamp = new Date(response.Timestamp || 0).getTime();
-    if (!existing || timestamp >= Number(existing.completedAt || 0)) {
-      grouped[userId].progress[formId] = {
-        responseId: response.ResponseID,
-        score: Number(response.Score || 0),
-        totalPoints: Number(response.TotalPoints || 0),
-        percentage: Number(response.TotalPoints || 0) > 0 ? Math.round(percentageOf_(response)) : null,
-        completedAt: timestamp
-      };
+    if (timestamp >= Number(existing.completedAt || 0)) {
+      existing.responseId = response.ResponseID;
+      existing.score = Number(response.Score || 0);
+      existing.totalPoints = Number(response.TotalPoints || 0);
+      existing.percentage = Number(response.TotalPoints || 0) > 0 ? Math.round(percentageOf_(response)) : null;
+      existing.completedAt = timestamp;
     }
+    grouped[userId].progress[formId] = existing;
   });
 
   if (progressSheet.getLastRow() > 1) {
@@ -1871,7 +2108,7 @@ function updateStudentProgress_(user, formId, progressItem) {
   if (row) writeObjectRow_(sheet, row, object);
   else appendObject_(sheet, object);
   putJsonCache_('student_progress_' + userId, progress, APP.dataCacheSeconds);
-  CacheService.getScriptCache().remove('published_' + userId + '_' + getVersion_('FORMS_VERSION'));
+  CacheService.getScriptCache().remove('published_' + userId + '_' + String(formId) + '_' + getVersion_('FORMS_VERSION'));
 }
 
 function removeFormFromAllProgress_(formId) {
@@ -1893,11 +2130,18 @@ function validateForm_(form) {
   if (!Array.isArray(form.questions) || form.questions.length === 0) throw new Error('Add at least one question.');
 
   form.questions.forEach(function(q, index) {
-    if (!String(q.question || '').trim()) throw new Error('Question ' + (index + 1) + ' is blank.');
+    var questionText = String(q.question || '').trim();
+    var imageUrl = safeImageUrl_(q.imageUrl);
+    if (!questionText && !imageUrl) throw new Error('Question ' + (index + 1) + ' needs text or an image.');
     var type = String(q.type || 'multiple_choice');
     if (['multiple_choice', 'checkbox', 'dropdown'].indexOf(type) >= 0) {
-      var options = (q.options || []).map(function(v) { return String(v).trim(); }).filter(Boolean);
-      if (options.length < 2) throw new Error('Question ' + (index + 1) + ' needs at least two choices.');
+      var rawOptions = Array.isArray(q.options) ? q.options : [];
+      var optionImages = Array.isArray(q.optionImages) ? q.optionImages : [];
+      var validCount = 0;
+      rawOptions.forEach(function(v, optionIndex) {
+        if (String(v || '').trim() || safeImageUrl_(optionImages[optionIndex])) validCount += 1;
+      });
+      if (validCount < 2) throw new Error('Question ' + (index + 1) + ' needs at least two choices.');
     }
   });
 }
@@ -1909,7 +2153,18 @@ function replaceQuestions_(sheet, formId, questions) {
   var headers = getSheetHeaders_(sheet);
   var values = questions.map(function(q, index) {
     var type = String(q.type || 'multiple_choice');
-    var options = (q.options || []).map(function(v) { return String(v).trim(); }).filter(Boolean);
+    var rawOptions = Array.isArray(q.options) ? q.options : [];
+    var rawImages = Array.isArray(q.optionImages) ? q.optionImages : [];
+    var options = [];
+    var optionImages = [];
+    rawOptions.forEach(function(value, optionIndex) {
+      var text = String(value || '').trim();
+      var image = safeImageUrl_(rawImages[optionIndex]);
+      if (!text && image) text = 'Choice ' + (optionIndex + 1);
+      if (!text && !image) return;
+      options.push(text);
+      optionImages.push(image);
+    });
     var answer = q.answer;
     if (type === 'checkbox' && !Array.isArray(answer)) answer = answer ? [answer] : [];
     if (type !== 'checkbox' && Array.isArray(answer)) answer = answer[0] || '';
@@ -1923,7 +2178,9 @@ function replaceQuestions_(sheet, formId, questions) {
       Required: Boolean(q.required),
       OptionsJSON: JSON.stringify(options),
       AnswerJSON: JSON.stringify(answer === undefined ? '' : answer),
-      Points: Number(q.points || 0)
+      Points: Number(q.points || 0),
+      ImageURL: safeImageUrl_(q.imageUrl),
+      OptionImagesJSON: JSON.stringify(optionImages)
     };
     return headers.map(function(h) { return object[h] === undefined ? '' : object[h]; });
   });
@@ -1958,6 +2215,8 @@ function getFormData_(formId, allowMissing) {
         question: q.Question,
         required: toBool_(q.Required),
         options: safeJson_(q.OptionsJSON, []),
+        optionImages: safeJson_(q.OptionImagesJSON, []),
+        imageUrl: safeImageUrl_(q.ImageURL),
         answer: safeJson_(q.AnswerJSON, ''),
         points: Number(q.Points || 0)
       };

@@ -1,19 +1,21 @@
-SENSELEARN ASSESSMENT CODE + LRN UPDATE
+SENSELEARN RE-ATTEMPT + IMAGES UPDATE
 
 [ ] Back up the Google Sheet
-[ ] Replace Apps Script Code.gs with backend/Code.gs
+[ ] Replace Apps Script Code.gs
 [ ] Run setupApp once
-[ ] Confirm Forms has AssessmentCode column
-[ ] Confirm Sessions has AccessFormID column
-[ ] Edit Apps Script deployment and create a New version
-[ ] Confirm the existing /exec URL still works
-[ ] Replace project files in the existing VS Code folder
+[ ] Approve Google Drive permission
+[ ] Deploy Apps Script as a New version
+[ ] Copy all updated frontend files into the existing Git project
+[ ] Confirm api/image-proxy.js is included
 [ ] git add .
-[ ] git commit -m "Add assessment code LRN access and bulk student import"
+[ ] git commit -m "Add reattempt image questions and engaging results"
 [ ] git push
-[ ] Wait for Vercel deployment to show Ready
-[ ] Create/publish a test assessment and copy its code
-[ ] Bulk import a test student using LRN, Full Name, and Section
-[ ] Test Assessment Code + LRN student access
-[ ] Confirm the correct assessment opens directly
-[ ] Test timer, anti-cheating, offline download, and later sync
+[ ] Wait for Vercel status Ready
+[ ] Refresh the installed PWA online
+[ ] Test question image upload
+[ ] Test choice image upload
+[ ] Test Assessment Code + LRN login
+[ ] Test Attempt 1 submission
+[ ] Test teacher Allow re-attempt button
+[ ] Test Attempt 2 submission
+[ ] Test offline assessment images

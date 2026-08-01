@@ -1,101 +1,89 @@
-# SenseLearn — Assessment Code + LRN + Bulk Student Import
+# SenseLearn — Re-attempt, Image Questions, and Engaging Results
 
-This update keeps the installable PWA, Google Sheets/Apps Script backend, offline mode, timer, anti-cheating, multi-account roles, activity types, and fast-loading optimizations.
+This version keeps the existing Assessment Code + LRN login, bulk student import, timer, anti-cheating, automatic scoring, offline answering, and Google Sheets backend.
 
-## New student access flow
+## New features
 
-Students no longer use the shared school code. To open an assessment, they enter:
+### Teacher-controlled re-attempt
+- Open an assessment's **Results** page.
+- Find the student's latest result.
+- Press **Allow re-attempt**.
+- The student enters the same Assessment Code and LRN again.
+- Each click grants one additional submission.
+- Every response is labeled Attempt 1, Attempt 2, and so on.
 
-1. **Assessment Code** — created by the teacher for that specific assessment.
-2. **LRN** — the learner's registered LRN from the Users sheet.
+The `Reattempts` sheet records the allowance and the teacher who granted it.
 
-The student session is limited to the assessment connected to that code. Admin and Teacher accounts still use username and password.
+### Images in questions and choices
+- In the activity editor, press **Upload question image**.
+- Each choice also has an **Image** button.
+- Images are compressed in the browser before uploading.
+- Apps Script saves them in a Google Drive folder named `SenseLearn Question Images - <Spreadsheet Name>`.
+- The folder's images are shared as Anyone with the link so they can display in the student PWA.
+- Offline download converts the assessment images into local data so they remain visible without internet.
 
-## Assessment code in the activity editor
+Important: Some managed Google Workspace domains prohibit Anyone-with-link sharing. If image upload reports that restriction, the Workspace administrator must allow link sharing, or the backend must use a Google account that permits it.
 
-When creating or editing an activity, use the **Assessment code** field.
+### More engaging design
+- Visual choice cards with optional images
+- Improved question screen and progress display
+- Celebratory student result page with performance feedback
+- Teacher results dashboard with performance bands
+- Student result cards with attempt number, time, security status, answers, and re-attempt controls
 
-- A six-character code is generated automatically.
-- The teacher may replace it with a custom code.
-- Allowed format: 4–20 letters, numbers, or hyphens.
-- Codes are converted to uppercase.
-- Duplicate codes are rejected.
-- Existing activities receive codes when `setupApp()` is run.
+## Google Sheets changes
 
-The activity list shows the code and includes a **Copy code** button.
+Run `setupApp()` once after replacing `Code.gs`. It adds missing sheets and columns without deleting existing records:
 
-## Bulk import students
+- New sheet: `Reattempts`
+- `Questions`: `ImageURL`, `OptionImagesJSON`
+- `Responses`: `AttemptNumber`
+- `Attempts`: `AttemptNumber`
 
-Log in as Administrator, then open:
+It also rebuilds attempt numbers and student progress for existing results.
 
-`Accounts → Bulk import students`
-
-You can:
-
-- upload a CSV file;
-- download the built-in CSV template; or
-- copy rows from Excel/Google Sheets and paste them into the importer.
-
-Required headers:
-
-```csv
-LRN,Full Name,Section,Status
-123456789012,Juan Dela Cruz,Grade 10-Rizal,Active
-```
-
-`Status` is optional and defaults to `Active`.
-
-The importer can process up to 1,000 rows at a time. Existing students with the same LRN can be updated instead of duplicated.
-
-A copy of the template is included at:
-
-`templates/Student_Import_Template.csv`
-
-## Updating Google Apps Script
+## Update Google Apps Script
 
 1. Back up the Google Sheet.
-2. Open `backend/Code.gs` in VS Code.
-3. Copy all of its contents.
-4. Open the Sheet → **Extensions → Apps Script**.
-5. Replace the old `Code.gs`.
-6. Save.
-7. Select `setupApp` and click **Run** once.
-8. Approve permissions if requested.
-9. Open **Deploy → Manage deployments → Edit**.
-10. Select **New version**, then deploy.
+2. Open **Extensions → Apps Script**.
+3. Replace the old `Code.gs` with `backend/Code.gs` from this package.
+4. Save.
+5. Select `setupApp` and press **Run** once.
+6. Approve the new Google Drive permission requested for image uploads.
+7. Open **Deploy → Manage deployments**.
+8. Edit the existing Web app deployment.
+9. Select **New version** and press **Deploy**.
+10. Keep the existing `/exec` URL so the Vercel environment variable does not need to change.
 
-Running `setupApp()` adds these columns without deleting existing data:
+## Update VS Code / GitHub / Vercel
 
-- `AssessmentCode` in Forms
-- `AccessFormID` in Sessions
-
-It also creates assessment codes for existing activities that do not yet have one.
-
-## Updating GitHub and Vercel
-
-Copy the updated project files into the existing local repository. Do not delete the hidden `.git` folder.
+Copy the files in this package over the files in the existing project. Keep the hidden `.git` folder.
 
 Run:
 
 ```bash
 git add .
-git commit -m "Add assessment code LRN access and bulk student import"
+git commit -m "Add reattempt image questions and engaging results"
 git push
 ```
 
-Vercel should deploy automatically after the push. Open the app online once so the updated service worker can replace the old cached version.
+Vercel should deploy automatically. This package adds `api/image-proxy.js`; make sure the `api` folder is included in the GitHub commit.
 
-## Test checklist
+When Vercel shows **Ready**:
 
-1. Create or edit an activity and note its assessment code.
-2. Publish the activity.
-3. Bulk import one test student with LRN, full name, and section.
-4. Log out of the Admin account.
-5. On the Student tab, enter the assessment code and test LRN.
-6. Confirm that the correct assessment opens directly.
-7. Test the timer, anti-cheating, submission, and results.
-8. Test downloading and completing the assessment offline.
+1. Open the app online.
+2. Refresh once.
+3. Close the installed PWA.
+4. Open it again to activate the new service worker.
 
-## Security note
+## Recommended test
 
-Assessment Code + LRN is convenient, but it is weaker than an individual password. Keep LRNs private, use different codes for different assessments, and close the assessment after the testing period.
+1. Create or edit a test assessment.
+2. Add one question image and one choice image.
+3. Publish the assessment.
+4. Use a test student's Assessment Code + LRN.
+5. Complete Attempt 1.
+6. Open Results as the teacher and press **Allow re-attempt**.
+7. Enter the same code and LRN again and complete Attempt 2.
+8. Confirm both attempts appear in Results.
+9. Download an image assessment offline and verify the images remain visible with Wi-Fi/data off.
