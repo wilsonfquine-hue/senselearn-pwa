@@ -1,18 +1,19 @@
-SENSELEARN ACTIVITY TYPES + QUICK STUDENT LOGIN
+SENSELEARN ASSESSMENT CODE + LRN UPDATE
 
 [ ] Back up the Google Sheet
 [ ] Replace Apps Script Code.gs with backend/Code.gs
 [ ] Run setupApp once
+[ ] Confirm Forms has AssessmentCode column
+[ ] Confirm Sessions has AccessFormID column
 [ ] Edit Apps Script deployment and create a New version
 [ ] Confirm the existing /exec URL still works
 [ ] Replace project files in the existing VS Code folder
 [ ] git add .
-[ ] git commit -m "Add activity types and quick student login"
+[ ] git commit -m "Add assessment code LRN access and bulk student import"
 [ ] git push
 [ ] Wait for Vercel deployment to show Ready
-[ ] Log in as Admin > Settings and confirm/change School Code
-[ ] Add one test Student with Full Name, Student ID, and Section
-[ ] Test Student login using School Code + Student ID
-[ ] Create each activity type and verify the label
-[ ] Open the installed app online once, refresh, close, and reopen
-[ ] Test offline download and later result sync
+[ ] Create/publish a test assessment and copy its code
+[ ] Bulk import a test student using LRN, Full Name, and Section
+[ ] Test Assessment Code + LRN student access
+[ ] Confirm the correct assessment opens directly
+[ ] Test timer, anti-cheating, offline download, and later sync

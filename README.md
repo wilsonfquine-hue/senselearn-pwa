@@ -1,60 +1,101 @@
-# SenseLearn — Activity Types + Quick Student Login
+# SenseLearn — Assessment Code + LRN + Bulk Student Import
 
-This version adds:
+This update keeps the installable PWA, Google Sheets/Apps Script backend, offline mode, timer, anti-cheating, multi-account roles, activity types, and fast-loading optimizations.
 
-- Activity type dropdown: **Quiz, Assignment, Summative, Activity, Exam**
-- Student login using **School Code + Student ID Number**
-- Admin setting to change the School Code
-- Admin/Teacher login remains username + password
-- Students no longer need a password
-- Existing timer, anti-cheating, offline mode, caching, pagination, and Google Sheets storage remain
+## New student access flow
 
-## Update Google Apps Script
+Students no longer use the shared school code. To open an assessment, they enter:
 
-1. Back up the current Google Sheet.
-2. Replace Apps Script `Code.gs` with `backend/Code.gs`.
-3. Save and run `setupApp()` once.
-4. Deploy > Manage deployments > Edit > New version > Deploy.
-5. Keep the same `/exec` deployment URL.
+1. **Assessment Code** — created by the teacher for that specific assessment.
+2. **LRN** — the learner's registered LRN from the Users sheet.
 
-`setupApp()` adds:
+The student session is limited to the assessment connected to that code. Admin and Teacher accounts still use username and password.
 
-- `Settings` sheet
-- `ActivityType` column in `Forms`
-- Default School Code: `SENSE2026`
+## Assessment code in the activity editor
 
-## Update GitHub / Vercel
+When creating or editing an activity, use the **Assessment code** field.
 
-Replace the project files, then run:
+- A six-character code is generated automatically.
+- The teacher may replace it with a custom code.
+- Allowed format: 4–20 letters, numbers, or hyphens.
+- Codes are converted to uppercase.
+- Duplicate codes are rejected.
+- Existing activities receive codes when `setupApp()` is run.
+
+The activity list shows the code and includes a **Copy code** button.
+
+## Bulk import students
+
+Log in as Administrator, then open:
+
+`Accounts → Bulk import students`
+
+You can:
+
+- upload a CSV file;
+- download the built-in CSV template; or
+- copy rows from Excel/Google Sheets and paste them into the importer.
+
+Required headers:
+
+```csv
+LRN,Full Name,Section,Status
+123456789012,Juan Dela Cruz,Grade 10-Rizal,Active
+```
+
+`Status` is optional and defaults to `Active`.
+
+The importer can process up to 1,000 rows at a time. Existing students with the same LRN can be updated instead of duplicated.
+
+A copy of the template is included at:
+
+`templates/Student_Import_Template.csv`
+
+## Updating Google Apps Script
+
+1. Back up the Google Sheet.
+2. Open `backend/Code.gs` in VS Code.
+3. Copy all of its contents.
+4. Open the Sheet → **Extensions → Apps Script**.
+5. Replace the old `Code.gs`.
+6. Save.
+7. Select `setupApp` and click **Run** once.
+8. Approve permissions if requested.
+9. Open **Deploy → Manage deployments → Edit**.
+10. Select **New version**, then deploy.
+
+Running `setupApp()` adds these columns without deleting existing data:
+
+- `AssessmentCode` in Forms
+- `AccessFormID` in Sessions
+
+It also creates assessment codes for existing activities that do not yet have one.
+
+## Updating GitHub and Vercel
+
+Copy the updated project files into the existing local repository. Do not delete the hidden `.git` folder.
+
+Run:
 
 ```bash
 git add .
-git commit -m "Add activity types and quick student login"
+git commit -m "Add assessment code LRN access and bulk student import"
 git push
 ```
 
-Vercel should deploy automatically. Open the app online once and refresh so the service worker updates.
+Vercel should deploy automatically after the push. Open the app online once so the updated service worker can replace the old cached version.
 
-## Change the School Code
+## Test checklist
 
-Log in as Admin, then open:
-
-`Settings > School Code`
-
-Use 4–20 letters, numbers, or hyphens.
-
-## Add a Student
-
-Admin > Accounts > Add account:
-
-- Full Name
-- Role: Student
-- Student ID
-- Section
-- Status: Active
-
-No student password is required. The student signs in using the shared School Code and their own Student ID.
+1. Create or edit an activity and note its assessment code.
+2. Publish the activity.
+3. Bulk import one test student with LRN, full name, and section.
+4. Log out of the Admin account.
+5. On the Student tab, enter the assessment code and test LRN.
+6. Confirm that the correct assessment opens directly.
+7. Test the timer, anti-cheating, submission, and results.
+8. Test downloading and completing the assessment offline.
 
 ## Security note
 
-School Code + Student ID is faster but less secure than an individual password or PIN. Keep Student IDs private and change the School Code when needed.
+Assessment Code + LRN is convenient, but it is weaker than an individual password. Keep LRNs private, use different codes for different assessments, and close the assessment after the testing period.

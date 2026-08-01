@@ -1,60 +1,39 @@
-# SenseLearn — Activity Types + Quick Student Login
+SENSELEARN — ASSESSMENT CODE + LRN + BULK STUDENT IMPORT
 
-This version adds:
+NEW FEATURES
+- Every assessment has its own editable Assessment Code.
+- Student access uses Assessment Code + LRN.
+- The student session is restricted to the assessment connected to the code.
+- Admin can bulk import students from CSV or pasted Excel/Google Sheets rows.
+- Required import columns: LRN, Full Name, Section. Status is optional.
+- Existing Activity Type, timer, anti-cheating, offline mode, caching, and pagination remain.
 
-- Activity type dropdown: **Quiz, Assignment, Summative, Activity, Exam**
-- Student login using **School Code + Student ID Number**
-- Admin setting to change the School Code
-- Admin/Teacher login remains username + password
-- Students no longer need a password
-- Existing timer, anti-cheating, offline mode, caching, pagination, and Google Sheets storage remain
-
-## Update Google Apps Script
-
-1. Back up the current Google Sheet.
-2. Replace Apps Script `Code.gs` with `backend/Code.gs`.
-3. Save and run `setupApp()` once.
+UPDATE GOOGLE APPS SCRIPT
+1. Back up the Google Sheet.
+2. Replace Apps Script Code.gs with backend/Code.gs.
+3. Save and run setupApp once.
 4. Deploy > Manage deployments > Edit > New version > Deploy.
-5. Keep the same `/exec` deployment URL.
+5. Keep the same /exec deployment URL.
 
-`setupApp()` adds:
+UPDATE GITHUB / VERCEL
+1. Replace the files in the existing VS Code project.
+2. Do not delete the hidden .git folder.
+3. Run:
+   git add .
+   git commit -m "Add assessment code LRN access and bulk student import"
+   git push
+4. Wait for the Vercel deployment to show Ready.
+5. Open the app online and refresh once so the service worker updates.
 
-- `Settings` sheet
-- `ActivityType` column in `Forms`
-- Default School Code: `SENSE2026`
+BULK IMPORT FORMAT
+LRN,Full Name,Section,Status
+123456789012,Juan Dela Cruz,Grade 10-Rizal,Active
 
-## Update GitHub / Vercel
+STUDENT ACCESS
+1. Teacher publishes the assessment and gives the Assessment Code.
+2. Student opens the app.
+3. Student enters Assessment Code and LRN.
+4. The correct assessment opens directly.
 
-Replace the project files, then run:
-
-```bash
-git add .
-git commit -m "Add activity types and quick student login"
-git push
-```
-
-Vercel should deploy automatically. Open the app online once and refresh so the service worker updates.
-
-## Change the School Code
-
-Log in as Admin, then open:
-
-`Settings > School Code`
-
-Use 4–20 letters, numbers, or hyphens.
-
-## Add a Student
-
-Admin > Accounts > Add account:
-
-- Full Name
-- Role: Student
-- Student ID
-- Section
-- Status: Active
-
-No student password is required. The student signs in using the shared School Code and their own Student ID.
-
-## Security note
-
-School Code + Student ID is faster but less secure than an individual password or PIN. Keep Student IDs private and change the School Code when needed.
+SECURITY
+Assessment Code + LRN is convenient but weaker than a personal password. Keep LRNs private, use different assessment codes, and close assessments after use.

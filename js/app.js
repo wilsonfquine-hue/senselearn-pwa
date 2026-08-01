@@ -29,7 +29,8 @@ const state = {
   accountSearchTimer: null,
   resultsFormId: '',
   resultsPage: 1,
-  resultsPageSize: 50
+  resultsPageSize: 50,
+  bulkImportRows: []
 };
 
 const app = document.getElementById('app');
@@ -152,7 +153,7 @@ function topbar() {
       <div class="user-meta"><strong>${esc(state.user.fullName)}</strong><span>${esc(state.user.role)}</span></div>
       ${!isStandalone()?'<button class="btn secondary small install-button" onclick="installApp()">Install</button>':''}
       ${online&&state.user.role!=='student'?'<button class="btn secondary small" onclick="openPasswordModal(false)">Password</button>':''}
-      <button class="btn ghost small" onclick="signOut()">Log out</button>
+      <button class="btn ghost small" onclick="signOut()">${state.user.role==='student'?'Enter new code':'Log out'}</button>
     </div>
   </header>`;
 }
@@ -166,8 +167,8 @@ function renderLogin(message = '', mode = 'student') {
     <section class="login-art">
       <div class="brand"><div class="brand-mark">S</div><span>SenseLearn Classroom</span></div>
       <h1>One school app.<br>Online or offline.</h1>
-      <p>Students sign in quickly using the school code and their Student ID. Teachers and administrators use their secure staff accounts.</p>
-      <div class="feature-chips"><span>Quick student login</span><span>Activity types</span><span>Offline mode</span><span>Timer</span><span>Anti-cheating</span></div>
+      <p>Students open a specific assessment using the assessment code and their LRN. Teachers and administrators use their secure staff accounts.</p>
+      <div class="feature-chips"><span>Assessment code + LRN</span><span>Activity types</span><span>Offline mode</span><span>Timer</span><span>Anti-cheating</span></div>
     </section>
     <section class="login-panel">
       <div class="login-card">
@@ -179,10 +180,10 @@ function renderLogin(message = '', mode = 'student') {
         ${studentMode ? `<form onsubmit="submitStudentLogin(event)">
           <div class="eyebrow" style="margin-top:18px">Student access</div>
           <h2>Open your classroom</h2>
-          <p class="muted">Enter the school code given by your teacher and your exact Student ID.</p>
-          <div class="field"><label>School Code</label><input id="studentSchoolCode" autocomplete="one-time-code" autocapitalize="characters" required ${navigator.onLine?'':'disabled'}></div>
-          <div class="field"><label>Student ID Number</label><input id="studentIdLogin" inputmode="text" autocomplete="username" required ${navigator.onLine?'':'disabled'}></div>
-          <button id="studentLoginButton" class="btn" type="submit" ${navigator.onLine?'':'disabled'}>Log in as Student</button>
+          <p class="muted">Enter the assessment code given by your teacher and your exact LRN.</p>
+          <div class="field"><label>Assessment Code</label><input id="studentAssessmentCode" autocomplete="one-time-code" autocapitalize="characters" placeholder="Example: MATH10-A1" required ${navigator.onLine?'':'disabled'}></div>
+          <div class="field"><label>LRN</label><input id="studentLrnLogin" inputmode="numeric" autocomplete="username" placeholder="Learner Reference Number" required ${navigator.onLine?'':'disabled'}></div>
+          <button id="studentLoginButton" class="btn" type="submit" ${navigator.onLine?'':'disabled'}>Open Assessment</button>
         </form>` : `<form onsubmit="submitLogin(event)">
           <div class="eyebrow" style="margin-top:18px">Staff access</div>
           <h2>Administrator or Teacher</h2>
@@ -212,14 +213,15 @@ async function submitStudentLogin(event) {
   event.preventDefault();
   const button = document.getElementById('studentLoginButton');
   button.disabled = true;
-  button.textContent = 'Checking ID…';
+  button.textContent = 'Checking assessment…';
   try {
-    const result = await run('loginStudent', document.getElementById('studentSchoolCode').value, document.getElementById('studentIdLogin').value);
+    const result = await run('loginAssessment', document.getElementById('studentAssessmentCode').value, document.getElementById('studentLrnLogin').value);
+    state.pendingFormId = result.formId || '';
     await completeLogin(result);
   } catch (error) {
     toast(error.message, true);
     button.disabled = false;
-    button.textContent = 'Log in as Student';
+    button.textContent = 'Open Assessment';
   }
 }
 
@@ -327,19 +329,17 @@ function renderStaffShell(section, preloadedForms = null, forceRefresh = true) {
     <aside class="sidebar">
       <div class="side-title">${isAdmin ? 'Administrator' : 'Teacher'} panel</div>
       <button class="nav-btn ${section === 'activities' ? 'active' : ''}" onclick="showActivities()">📚 Activities</button>
-      ${isAdmin ? `<button class="nav-btn ${section === 'accounts' ? 'active' : ''}" onclick="showAccounts()">👥 Accounts</button><button class="nav-btn ${section === 'settings' ? 'active' : ''}" onclick="showSettings()">⚙️ Settings</button>` : ''}
+      ${isAdmin ? `<button class="nav-btn ${section === 'accounts' ? 'active' : ''}" onclick="showAccounts()">👥 Accounts</button>` : ''}
       <button class="nav-btn" onclick="openPasswordModal(false)">🔐 Password</button>
     </aside>
     <main id="staffMain" class="staff-main"><div class="card empty">Loading…</div></main>
   </div>`;
   if (section === 'accounts' && isAdmin) loadAccounts();
-  else if (section === 'settings' && isAdmin) loadSettings();
   else loadActivities(preloadedForms, forceRefresh);
 }
 
 function showActivities() { renderStaffShell('activities'); }
 function showAccounts() { renderStaffShell('accounts'); }
-function showSettings() { renderStaffShell('settings'); }
 
 async function loadActivities(preloadedForms = null, forceRefresh = true) {
   const main = document.getElementById('staffMain');
@@ -390,48 +390,17 @@ function activityRow(form) {
     <div class="mini-cover accent-${esc(form.accent)}">${esc(form.icon)}</div>
     <div>
       <h3>${esc(form.title)}</h3>
-      <div class="toolbar"><span class="status ${esc(form.status)}">${esc(form.status)}</span><span class="chip">${esc(activityTypeLabel(form.activityType))}</span>${owner}${sections}<span class="chip">${form.responseCount} responses</span>${form.timeLimitMinutes ? `<span class="chip">⏱ ${form.timeLimitMinutes} min</span>` : ''}${form.antiCheatEnabled ? '<span class="chip">🛡 Anti-cheat</span>' : ''}</div>
+      <div class="toolbar"><span class="status ${esc(form.status)}">${esc(form.status)}</span><span class="chip">${esc(activityTypeLabel(form.activityType))}</span><span class="code-badge">Code: ${esc(form.assessmentCode || '—')}</span>${owner}${sections}<span class="chip">${form.responseCount} responses</span>${form.timeLimitMinutes ? `<span class="chip">⏱ ${form.timeLimitMinutes} min</span>` : ''}${form.antiCheatEnabled ? '<span class="chip">🛡 Anti-cheat</span>' : ''}</div>
       <div class="muted" style="font-size:12px;margin-top:7px">Updated ${esc(form.updatedAt || '—')}</div>
     </div>
     <div class="activity-actions">
       <button class="btn secondary small" onclick="editActivity('${attr(form.formId)}')">Edit</button>
       <button class="btn secondary small" onclick="viewResults('${attr(form.formId)}')">Results</button>
       ${form.status !== 'published' ? `<button class="btn good small" onclick="changeActivityStatus('${attr(form.formId)}','published')">Publish</button>` : `<button class="btn secondary small" onclick="changeActivityStatus('${attr(form.formId)}','closed')">Close</button>`}
-      <button class="btn secondary small" onclick="copyShareLink('${attr(form.formId)}')">Link</button>
+      <button class="btn secondary small" onclick="copyAssessmentCode('${attr(form.assessmentCode || '')}')">Copy code</button>
       <button class="btn danger small" onclick="removeActivity('${attr(form.formId)}')">Delete</button>
     </div>
   </div>`;
-}
-
-async function loadSettings() {
-  const main = document.getElementById('staffMain');
-  if (!main) return;
-  main.innerHTML = '<div class="card empty">Loading settings…</div>';
-  try {
-    const settings = await run('getAdminSettings', state.token);
-    main.innerHTML = `<div class="section-head"><div><div class="eyebrow">Administrator settings</div><h1>Student login</h1></div></div>
-      <form class="card" onsubmit="saveSchoolCodeSetting(event)" style="max-width:650px">
-        <h2>School Code</h2>
-        <p class="muted">All students use this code together with their own Student ID. Use 4–20 letters, numbers, or hyphens.</p>
-        <div class="field"><label>Current School Code</label><input id="schoolCodeSetting" value="${attr(settings.schoolCode || '')}" autocapitalize="characters" required></div>
-        <div class="install-tip"><b>Student login format:</b><br>School Code + Student ID Number</div>
-        <button id="saveSchoolCodeButton" class="btn" type="submit">Save School Code</button>
-      </form>`;
-  } catch (error) { handleSessionError(error); }
-}
-
-async function saveSchoolCodeSetting(event) {
-  event.preventDefault();
-  const button = document.getElementById('saveSchoolCodeButton');
-  button.disabled = true;
-  try {
-    const result = await run('saveSchoolCode', state.token, document.getElementById('schoolCodeSetting').value);
-    document.getElementById('schoolCodeSetting').value = result.schoolCode;
-    toast('School code updated. Give the new code to your students.');
-  } catch (error) {
-    handleSessionError(error);
-    button.disabled = false;
-  }
 }
 
 async function loadAccounts(page = 1) {
@@ -447,7 +416,7 @@ async function loadAccounts(page = 1) {
     const s = data.summary || {};
     main.innerHTML = `<div class="section-head">
       <div><div class="eyebrow">Administrator control</div><h1>User accounts</h1></div>
-      <button class="btn" onclick="openAccountEditor()">+ Add account</button>
+      <div class="toolbar"><button class="btn secondary" onclick="openBulkStudentImport()">Bulk import students</button><button class="btn" onclick="openAccountEditor()">+ Add account</button></div>
     </div>
     <div class="stats-grid">
       <div class="stat"><strong>${s.admins||0}</strong><span>Administrators</span></div>
@@ -455,10 +424,180 @@ async function loadAccounts(page = 1) {
       <div class="stat"><strong>${s.students||0}</strong><span>Students</span></div>
       <div class="stat"><strong>${s.active||0}</strong><span>Active accounts</span></div>
     </div>
-    <div class="card" style="padding:14px"><div class="field"><label>Search accounts</label><input id="accountSearch" value="${attr(existingQuery)}" placeholder="Name, username, Student ID, section" oninput="scheduleAccountSearch()"></div></div>
+    <div class="card" style="padding:14px"><div class="field"><label>Search accounts</label><input id="accountSearch" value="${attr(existingQuery)}" placeholder="Name, username, LRN, section" oninput="scheduleAccountSearch()"></div></div>
     <div id="accountList" class="account-list">${state.users.length ? state.users.map(accountRow).join('') : '<div class="card empty">No accounts matched your search.</div>'}</div>
     ${paginationControls(data.page, data.totalPages, 'goAccountsPage', data.total)} `;
   } catch (error) { handleSessionError(error); }
+}
+
+
+function openBulkStudentImport() {
+  state.bulkImportRows = [];
+  modalRoot.innerHTML = `<div class="modal-backdrop"><div class="modal bulk-import-modal">
+    <div class="eyebrow">Administrator</div>
+    <h2>Bulk import students</h2>
+    <p class="muted">Upload a CSV file or copy rows from Excel/Google Sheets. Required columns: <b>LRN, Full Name, Section</b>. Status is optional.</p>
+    <div class="toolbar" style="margin:14px 0">
+      <button type="button" class="btn secondary" onclick="downloadStudentTemplate()">Download CSV template</button>
+      <label class="btn secondary" style="display:inline-flex;align-items:center">Choose CSV<input id="bulkStudentFile" type="file" accept=".csv,.txt,text/csv,text/plain" class="hidden" onchange="readBulkStudentFile(event)"></label>
+    </div>
+    <div class="field"><label>Or paste rows from Excel</label><textarea id="bulkStudentText" placeholder="LRN&#9;Full Name&#9;Section&#9;Status&#10;123456789012&#9;Juan Dela Cruz&#9;Grade 10-Rizal&#9;Active"></textarea></div>
+    <div class="toolbar" style="margin-top:10px"><button type="button" class="btn secondary" onclick="parseBulkStudentText()">Preview pasted rows</button><label class="switchline"><input id="bulkUpdateExisting" type="checkbox" checked> Update existing students with the same LRN</label></div>
+    <div id="bulkImportPreview" class="import-preview"><div class="empty">No rows loaded yet.</div></div>
+    <div class="modal-actions"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button id="bulkImportButton" type="button" class="btn" onclick="submitBulkStudentImport()" disabled>Import students</button></div>
+  </div></div>`;
+}
+
+function downloadStudentTemplate() {
+  const csv = 'LRN,Full Name,Section,Status\r\n123456789012,Juan Dela Cruz,Grade 10-Rizal,Active\r\n';
+  const blob = new Blob([csv], {type:'text/csv;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'SenseLearn_Student_Import_Template.csv';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function readBulkStudentFile(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    document.getElementById('bulkStudentText').value = text;
+    loadBulkStudentRows(text);
+  } catch (error) {
+    toast('The file could not be read.', true);
+  }
+}
+
+function parseBulkStudentText() {
+  loadBulkStudentRows(document.getElementById('bulkStudentText')?.value || '');
+}
+
+function loadBulkStudentRows(text) {
+  try {
+    state.bulkImportRows = parseStudentImportText(text);
+    renderBulkImportPreview();
+  } catch (error) {
+    state.bulkImportRows = [];
+    renderBulkImportPreview(error.message);
+  }
+}
+
+function parseStudentImportText(text) {
+  const clean = String(text || '').replace(/^\uFEFF/, '').trim();
+  if (!clean) throw new Error('Paste student rows or choose a CSV file.');
+
+  const delimiter = clean.includes('\t') ? '\t' : ',';
+  const rows = parseDelimitedRows(clean, delimiter).filter(row => row.some(cell => String(cell).trim()));
+  if (rows.length < 2) throw new Error('The file must contain a header row and at least one student.');
+
+  const normalizedHeaders = rows[0].map(value => String(value).trim().toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const aliases = {
+    lrn:['lrn','studentid','learnerreferencenumber','idnumber'],
+    fullName:['fullname','name','studentname','learnername'],
+    section:['section','class','classsection'],
+    status:['status','accountstatus']
+  };
+  const column = {};
+  Object.keys(aliases).forEach(key => {
+    column[key] = normalizedHeaders.findIndex(header => aliases[key].includes(header));
+  });
+  if (column.lrn < 0 || column.fullName < 0 || column.section < 0) {
+    throw new Error('Required headers are LRN, Full Name, and Section.');
+  }
+
+  return rows.slice(1).map((row, index) => ({
+    rowNumber:index + 2,
+    lrn:String(row[column.lrn] ?? '').trim(),
+    fullName:String(row[column.fullName] ?? '').trim(),
+    section:String(row[column.section] ?? '').trim(),
+    status:column.status >= 0 ? String(row[column.status] ?? 'Active').trim() : 'Active'
+  })).filter(row => row.lrn || row.fullName || row.section);
+}
+
+function parseDelimitedRows(text, delimiter) {
+  if (delimiter === '\t') {
+    return String(text).split(/\r?\n/).map(line => line.split('\t'));
+  }
+  const rows = [];
+  let row = [];
+  let field = '';
+  let quoted = false;
+  const source = String(text);
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i];
+    if (char === '"') {
+      if (quoted && source[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else {
+        quoted = !quoted;
+      }
+    } else if (char === delimiter && !quoted) {
+      row.push(field);
+      field = '';
+    } else if ((char === '\n' || char === '\r') && !quoted) {
+      if (char === '\r' && source[i + 1] === '\n') i++;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += char;
+    }
+  }
+  row.push(field);
+  rows.push(row);
+  return rows;
+}
+
+function renderBulkImportPreview(errorMessage = '') {
+  const preview = document.getElementById('bulkImportPreview');
+  const button = document.getElementById('bulkImportButton');
+  if (!preview || !button) return;
+
+  if (errorMessage) {
+    preview.innerHTML = `<div class="card" style="color:var(--danger);background:#fff4f3">${esc(errorMessage)}</div>`;
+    button.disabled = true;
+    return;
+  }
+  const rows = state.bulkImportRows || [];
+  button.disabled = !rows.length;
+  if (!rows.length) {
+    preview.innerHTML = '<div class="empty">No rows loaded yet.</div>';
+    return;
+  }
+  const sample = rows.slice(0, 8);
+  preview.innerHTML = `<div class="import-summary"><b>${rows.length} student row${rows.length===1?'':'s'} ready</b><span>Showing the first ${sample.length}</span></div>
+    <div class="table-wrap"><table class="data-table import-table"><thead><tr><th>LRN</th><th>Full Name</th><th>Section</th><th>Status</th></tr></thead><tbody>${sample.map(row=>`<tr><td>${esc(row.lrn)}</td><td>${esc(row.fullName)}</td><td>${esc(row.section)}</td><td>${esc(row.status||'Active')}</td></tr>`).join('')}</tbody></table></div>`;
+}
+
+async function submitBulkStudentImport() {
+  const rows = state.bulkImportRows || [];
+  if (!rows.length) return toast('Load student rows first.', true);
+  const button = document.getElementById('bulkImportButton');
+  button.disabled = true;
+  button.textContent = 'Importing…';
+  try {
+    const result = await run('bulkImportStudents', state.token, rows, {
+      updateExisting:document.getElementById('bulkUpdateExisting')?.checked !== false
+    });
+    const errors = Array.isArray(result.errors) ? result.errors : [];
+    modalRoot.innerHTML = `<div class="modal-backdrop"><div class="modal">
+      <div class="eyebrow">Import completed</div><h2>Student accounts updated</h2>
+      <div class="stats-grid" style="grid-template-columns:repeat(3,1fr)"><div class="stat"><strong>${result.created||0}</strong><span>Created</span></div><div class="stat"><strong>${result.updated||0}</strong><span>Updated</span></div><div class="stat"><strong>${result.skipped||0}</strong><span>Skipped</span></div></div>
+      ${errors.length?`<div class="card" style="background:#fff8ef"><b>Rows needing correction</b>${errors.slice(0,20).map(item=>`<div class="violation-detail">Row ${item.row}${item.lrn?` · ${esc(item.lrn)}`:''}: ${esc(item.message)}</div>`).join('')}</div>`:'<div class="card" style="background:#eefbf3"><b>All loaded rows were processed successfully.</b></div>'}
+      <div class="modal-actions"><button type="button" class="btn" onclick="closeModal();loadAccounts(1)">Done</button></div>
+    </div></div>`;
+  } catch (error) {
+    toast(error.message, true);
+    button.disabled = false;
+    button.textContent = 'Import students';
+  }
 }
 
 function scheduleAccountSearch() {
@@ -470,7 +609,7 @@ function goAccountsPage(page) { loadAccounts(page); }
 
 function accountRow(user) {
   return `<div class="account-row">
-    <div><h3>${esc(user.fullName)}</h3><div class="muted">${user.role==='student' ? `ID ${esc(user.studentId)}${user.section ? ` · ${esc(user.section)}` : ''}` : `@${esc(user.username)}`}</div></div>
+    <div><h3>${esc(user.fullName)}</h3><div class="muted">${user.role==='student' ? `LRN ${esc(user.studentId)}${user.section ? ` · ${esc(user.section)}` : ''}` : `@${esc(user.username)}`}</div></div>
     <div><span class="role ${esc(user.role)}">${esc(user.role)}</span></div>
     <div><span class="status ${esc(user.status)}">${esc(user.status)}</span><div class="muted" style="font-size:11px;margin-top:6px">Last login: ${esc(user.lastLogin || 'Never')}</div></div>
     <div class="account-actions">
@@ -494,14 +633,14 @@ function openAccountEditor(userId = '') {
       <div class="field"><label>Status</label><select id="accountStatus"><option value="active" ${!user || user.status === 'active' ? 'selected' : ''}>Active</option><option value="inactive" ${user && user.status === 'inactive' ? 'selected' : ''}>Inactive</option></select></div>
     </div>
     <div id="studentFields" class="row2" style="margin-top:13px">
-      <div class="field"><label>Student ID</label><input id="accountStudentId" value="${attr(user ? user.studentId : '')}"></div>
+      <div class="field"><label>LRN</label><input id="accountStudentId" inputmode="numeric" value="${attr(user ? user.studentId : '')}"></div>
       <div class="field"><label>Section</label><input id="accountSection" value="${attr(user ? user.section : '')}" placeholder="Example: Grade 10-Rizal"></div>
     </div>
     <div id="staffPasswordFields">
       <div class="field" style="margin-top:13px"><label>${user ? 'New password (leave blank to keep current)' : 'Temporary password'}</label><input id="accountPassword" type="password" minlength="8"></div>
       <label class="switchline" style="margin-top:13px"><input id="accountMustChange" type="checkbox" checked> Require password change at next login</label>
     </div>
-    <div id="studentLoginNote" class="install-tip hidden"><b>No student password is needed.</b><br>The student will use the School Code and Student ID Number.</div>
+    <div id="studentLoginNote" class="install-tip hidden"><b>No student password is needed.</b><br>The student will use the assessment code and LRN.</div>
     <div class="modal-actions"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button id="saveAccountButton" class="btn" type="submit">Save account</button></div>
   </form></div>`;
   toggleStudentFields();
@@ -578,7 +717,7 @@ async function newActivity() {
   state.users = owners.length ? owners : state.users;
   state.currentForm = {
     formId:'', title:'', description:'', subject:'General', estimatedMinutes:10,
-    accent:'violet', icon:'📘', activityType:'quiz', isQuiz:true, status:'draft', limitOneResponse:true,
+    accent:'violet', icon:'📘', activityType:'quiz', assessmentCode:generateAssessmentCodeClient(), isQuiz:true, status:'draft', limitOneResponse:true,
     showScore:true, timeLimitMinutes:0, antiCheatEnabled:false, maxViolations:3,
     requireFullscreen:false, ownerUserId:state.user.userId, targetSections:'',
     questions:[{questionId:'',type:'multiple_choice',question:'',required:true,options:['Option 1','Option 2'],answer:'',points:1}]
@@ -607,7 +746,10 @@ function renderActivityEditor() {
       <main>
         <div class="card">
           <div class="row3"><div class="field"><label>Title</label><input id="activityTitle" value="${attr(f.title)}" placeholder="Activity title"></div><div class="field"><label>Subject</label><input id="activitySubject" value="${attr(f.subject)}"></div><div class="field"><label>Activity type</label><select id="activityType" onchange="activityTypeChanged()">${activityTypeOptions(f.activityType || (f.isQuiz?'quiz':'activity'))}</select></div></div>
-          <div class="field" style="margin-top:13px"><label>Description</label><textarea id="activityDescription">${esc(f.description)}</textarea></div>
+          <div class="row2" style="margin-top:13px">
+            <div class="field"><label>Assessment code</label><div class="code-field-row"><input id="assessmentCode" value="${attr(f.assessmentCode || generateAssessmentCodeClient())}" maxlength="20" autocapitalize="characters" placeholder="Example: MATH10-A1"><button type="button" class="btn secondary" onclick="regenerateAssessmentCode()">Generate</button></div><div class="muted" style="font-size:12px;margin-top:6px">Students will enter this code together with their LRN.</div></div>
+            <div class="field"><label>Description</label><textarea id="activityDescription">${esc(f.description)}</textarea></div>
+          </div>
           <div class="row4" style="margin-top:13px"><div class="field"><label>Icon</label><input id="activityIcon" value="${attr(f.icon)}"></div><div class="field"><label>Accent</label><select id="activityAccent">${['violet','blue','green','orange','pink','teal'].map(v=>`<option value="${v}" ${v===f.accent?'selected':''}>${capitalize(v)}</option>`).join('')}</select></div><div class="field"><label>Estimated minutes</label><input id="estimatedMinutes" type="number" min="1" value="${Number(f.estimatedMinutes||10)}"></div><div class="field"><label>Time limit (0 = none)</label><input id="timeLimitMinutes" type="number" min="0" value="${Number(f.timeLimitMinutes||0)}"></div></div>
           <div class="row2" style="margin-top:13px"><div class="field"><label>Assigned sections</label><input id="targetSections" value="${attr(f.targetSections||'')}" placeholder="Leave blank for all; or Grade 10-Rizal, Grade 10-Bonifacio"></div>${state.user.role === 'admin' ? `<div class="field"><label>Activity owner</label><select id="ownerUserId">${owners.map(u=>`<option value="${attr(u.userId)}" ${String(u.userId)===String(f.ownerUserId)?'selected':''}>${esc(u.fullName)} (${esc(u.role)})</option>`).join('')}</select></div>` : '<div></div>'}</div>
         </div>
@@ -631,6 +773,18 @@ function renderActivityEditor() {
     </div>
   </div>`;
   f.questions.forEach(addQuestion);
+}
+
+function generateAssessmentCodeClient() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) code += alphabet[Math.floor(Math.random() * alphabet.length)];
+  return code;
+}
+
+function regenerateAssessmentCode() {
+  const input = document.getElementById('assessmentCode');
+  if (input) input.value = generateAssessmentCodeClient();
 }
 
 function activityTypeOptions(selected) {
@@ -757,7 +911,8 @@ async function saveCurrentActivity(status) {
     formId:state.currentForm.formId||'', title:document.getElementById('activityTitle').value.trim(),
     description:document.getElementById('activityDescription').value.trim(), subject:document.getElementById('activitySubject').value.trim(),
     estimatedMinutes:Number(document.getElementById('estimatedMinutes').value||10), accent:document.getElementById('activityAccent').value,
-    icon:document.getElementById('activityIcon').value.trim()||'📘', activityType:document.getElementById('activityType').value, isQuiz:document.getElementById('isQuiz').checked,
+    icon:document.getElementById('activityIcon').value.trim()||'📘', activityType:document.getElementById('activityType').value,
+    assessmentCode:document.getElementById('assessmentCode').value.trim().toUpperCase(), isQuiz:document.getElementById('isQuiz').checked,
     status, limitOneResponse:document.getElementById('limitOne').checked, showScore:document.getElementById('showScore').checked,
     timeLimitMinutes:Number(document.getElementById('timeLimitMinutes').value||0), antiCheatEnabled:document.getElementById('antiCheatEnabled').checked,
     maxViolations:Number(document.getElementById('maxViolations').value||3), requireFullscreen:document.getElementById('requireFullscreen').checked,
@@ -781,6 +936,17 @@ async function removeActivity(formId) {
   if (!confirm('Delete this activity? Existing response rows will remain in the Responses sheet.')) return;
   try { await run('deleteForm', state.token, formId); toast('Activity deleted.'); loadActivities(); }
   catch (error) { handleSessionError(error); }
+}
+
+async function copyAssessmentCode(code) {
+  const value = String(code || '').trim();
+  if (!value) return toast('This assessment has no code yet.', true);
+  try {
+    await navigator.clipboard.writeText(value);
+    toast('Assessment code copied: ' + value);
+  } catch (error) {
+    prompt('Copy the assessment code:', value);
+  }
 }
 
 function shareUrl(formId) { return location.href.split('?')[0] + '?form=' + encodeURIComponent(formId); }

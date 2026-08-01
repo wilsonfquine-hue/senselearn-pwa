@@ -1,5 +1,5 @@
-const SHELL_CACHE = 'senselearn-code-login-v1';
-const STATIC_CACHE = 'senselearn-static-v4-code-login';
+const SHELL_CACHE = 'senselearn-assessment-lrn-v1';
+const STATIC_CACHE = 'senselearn-static-v5-assessment-lrn';
 const APP_SHELL = [
   '/',
   '/index.html',

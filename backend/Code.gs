@@ -25,14 +25,15 @@ const APP = {
     ],
     Sessions: [
       'SessionTokenHash', 'UserID', 'Username', 'Role', 'CreatedAt',
-      'ExpiresAt', 'LastSeenAt', 'Status'
+      'ExpiresAt', 'LastSeenAt', 'Status', 'AccessFormID'
     ],
     Forms: [
       'FormID', 'Title', 'Description', 'IsQuiz', 'Status',
       'LimitOneResponse', 'ShowScore', 'CreatedAt', 'UpdatedAt',
       'Subject', 'EstimatedMinutes', 'Accent', 'Icon',
       'TimeLimitMinutes', 'AntiCheatEnabled', 'MaxViolations', 'RequireFullscreen',
-      'OwnerUserID', 'OwnerName', 'TargetSections', 'QuestionCount', 'ActivityType'
+      'OwnerUserID', 'OwnerName', 'TargetSections', 'QuestionCount', 'ActivityType',
+      'AssessmentCode'
     ],
     Questions: [
       'FormID', 'QuestionID', 'Order', 'Type', 'Question',
@@ -99,12 +100,14 @@ function doPost(e) {
     var actions = {
       login: login,
       loginStudent: loginStudent,
+      loginAssessment: loginAssessment,
       logout: logout,
       bootstrapApp: bootstrapApp,
       changeOwnPassword: changeOwnPassword,
       listUsers: listUsers,
       listUsersPage: listUsersPage,
       saveUser: saveUser,
+      bulkImportStudents: bulkImportStudents,
       resetUserPassword: resetUserPassword,
       setUserStatus: setUserStatus,
       getAdminSettings: getAdminSettings,
@@ -159,6 +162,7 @@ function setupApp() {
   ensureDefaultSettings_(ss);
   var admin = ensureDefaultAdmin_(ss);
   migrateExistingOwnership_(ss, admin);
+  ensureAssessmentCodes_(ss);
   rebuildQuestionCounts_(ss);
   rebuildFormStats_(ss);
   rebuildStudentProgress_(ss);
@@ -360,7 +364,7 @@ function login(username, password) {
     throw new Error('Incorrect username or password.');
   }
   if (normalize_(user.Role) === 'student') {
-    throw new Error('Students must use School Code and Student ID.');
+    throw new Error('Students must use an assessment code and LRN.');
   }
 
   var candidate = hashPassword_(String(password), String(user.PasswordSalt || ''));
@@ -370,29 +374,62 @@ function login(username, password) {
   return createSessionForUser_(user, userRow);
 }
 
-function loginStudent(schoolCode, studentId) {
+function loginAssessment(assessmentCode, lrn) {
   assertAppReady_();
   maybeCleanupExpiredSessions_();
-  var expectedCode = normalizeSchoolCode_(getSetting_('SCHOOL_CODE') || 'SENSE2026');
-  var enteredCode = normalizeSchoolCode_(schoolCode);
-  var cleanStudentId = String(studentId || '').trim();
-  if (!enteredCode || !cleanStudentId) throw new Error('Enter the school code and your Student ID.');
-  if (enteredCode !== expectedCode) throw new Error('Incorrect school code or Student ID.');
 
-  var usersSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
-  var userRow = findObjectRow_(usersSheet, 'StudentID', cleanStudentId);
-  var user = userRow ? rowObject_(usersSheet, userRow) : null;
-  if (!user || normalize_(user.Role) !== 'student' || normalize_(user.Status) !== 'active') {
-    throw new Error('Incorrect school code or Student ID.');
+  var cleanCode = normalizeAssessmentCode_(assessmentCode);
+  var cleanLrn = normalizeLrn_(lrn);
+  if (!cleanCode || !cleanLrn) throw new Error('Enter the assessment code and your LRN.');
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var form = findFormByAssessmentCode_(ss, cleanCode);
+  if (!form || normalize_(form.Status) !== 'published') {
+    throw new Error('The assessment code or LRN is incorrect, or the assessment is not open.');
   }
+
+  var usersSheet = ss.getSheetByName(APP.sheets.users);
+  var userRow = findObjectRow_(usersSheet, 'StudentID', cleanLrn);
+  var user = userRow ? rowObject_(usersSheet, userRow) : null;
+  if (!user) {
+    var matching = sheetObjects_(usersSheet).find(function(item) {
+      return normalizeLrn_(item.StudentID) === cleanLrn;
+    });
+    if (matching) {
+      user = matching;
+      userRow = findObjectRow_(usersSheet, 'UserID', matching.UserID);
+    }
+  }
+
+  if (!user || normalize_(user.Role) !== 'student' || normalize_(user.Status) !== 'active') {
+    throw new Error('The assessment code or LRN is incorrect, or the assessment is not open.');
+  }
+  if (!studentCanAccessForm_(user, form)) {
+    throw new Error('This assessment is not assigned to your section.');
+  }
+
+  var progress = getStudentProgressMap_(user);
+  if (toBool_(form.LimitOneResponse) && progress[String(form.FormID)]) {
+    throw new Error('You have already submitted this assessment.');
+  }
+
   if (toBool_(user.MustChangePassword)) {
     writeObjectRow_(usersSheet, userRow, { MustChangePassword: false, UpdatedAt: new Date() });
     user.MustChangePassword = false;
   }
-  return createSessionForUser_(user, userRow);
+
+  var result = createSessionForUser_(user, userRow, String(form.FormID || ''));
+  result.formId = String(form.FormID || '');
+  result.assessmentCode = cleanCode;
+  return result;
 }
 
-function createSessionForUser_(user, userRow) {
+// Backward-compatible API name. The first field is now the assessment code.
+function loginStudent(assessmentCode, studentId) {
+  return loginAssessment(assessmentCode, studentId);
+}
+
+function createSessionForUser_(user, userRow, accessFormId) {
   var token = makeSessionToken_();
   var now = new Date();
   var expires = new Date(now.getTime() + APP.sessionHours * 60 * 60 * 1000);
@@ -405,17 +442,19 @@ function createSessionForUser_(user, userRow) {
     CreatedAt: now,
     ExpiresAt: expires,
     LastSeenAt: now,
-    Status: 'active'
+    Status: 'active',
+    AccessFormID: String(accessFormId || '')
   });
 
   var usersSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
   if (userRow) writeObjectRow_(usersSheet, userRow, { LastLogin: now });
-  cacheAuth_(hashToken_(token), user, expires.getTime(), now.getTime());
+  cacheAuth_(hashToken_(token), user, expires.getTime(), now.getTime(), String(accessFormId || ''));
 
   return {
     ok: true,
     sessionToken: token,
     expiresAt: expires.getTime(),
+    accessFormId: String(accessFormId || ''),
     user: sanitizeUser_(user)
   };
 }
@@ -532,7 +571,7 @@ function saveUser(sessionToken, payload) {
   var userId = String(payload.userId || '').trim();
   var fullName = String(payload.fullName || '').trim();
   var role = normalize_(payload.role);
-  var studentId = String(payload.studentId || '').trim();
+  var studentId = role === 'student' ? normalizeLrn_(payload.studentId) : String(payload.studentId || '').trim();
   var username = normalizeUsername_(payload.username);
   if (role === 'student' && studentId) username = normalizeUsername_('student-' + studentId.replace(/[^a-zA-Z0-9_-]/g, ''));
   var section = String(payload.section || '').trim();
@@ -543,7 +582,7 @@ function saveUser(sessionToken, payload) {
   if (role !== 'student' && !username) throw new Error('Username is required.');
   if (!fullName) throw new Error('Full name is required.');
   if (['admin', 'teacher', 'student'].indexOf(role) === -1) throw new Error('Select a valid account role.');
-  if (role === 'student' && !studentId) throw new Error('Student ID is required for student accounts.');
+  if (role === 'student') validateLrn_(studentId);
   if (role === 'student' && !section) throw new Error('Section is required for student accounts.');
 
   var users = sheetObjects_(usersSheet);
@@ -556,7 +595,7 @@ function saveUser(sessionToken, payload) {
     var duplicateStudentId = users.find(function(u) {
       return normalize_(u.StudentID) === normalize_(studentId) && String(u.UserID) !== userId;
     });
-    if (duplicateStudentId) throw new Error('That Student ID is already assigned to another account.');
+    if (duplicateStudentId) throw new Error('That LRN is already assigned to another student.');
   }
 
   var now = new Date();
@@ -624,6 +663,145 @@ function saveUser(sessionToken, payload) {
   touchVersion_('USERS_VERSION');
   return { ok: true, userId: newUser.UserID, updated: false };
 }
+
+
+function bulkImportStudents(sessionToken, rows, options) {
+  requireSession_(sessionToken, ['admin']);
+  if (!Array.isArray(rows) || !rows.length) throw new Error('No student rows were provided.');
+  if (rows.length > 1000) throw new Error('Import a maximum of 1,000 students at a time.');
+
+  options = options || {};
+  var updateExisting = options.updateExisting !== false;
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  var headers = getSheetHeaders_(sheet);
+  var index = {};
+  headers.forEach(function(header, i) { index[header] = i; });
+
+  var lastRow = sheet.getLastRow();
+  var existingValues = lastRow > 1
+    ? sheet.getRange(2, 1, lastRow - 1, headers.length).getValues()
+    : [];
+  var byLrn = {};
+  var usernames = {};
+
+  existingValues.forEach(function(values, rowIndex) {
+    var lrn = normalizeLrn_(values[index.StudentID]);
+    if (lrn) byLrn[lrn] = rowIndex;
+    var username = normalizeUsername_(values[index.Username]);
+    if (username) usernames[username] = true;
+  });
+
+  var seen = {};
+  var newRows = [];
+  var created = 0;
+  var updated = 0;
+  var skipped = 0;
+  var errors = [];
+  var now = new Date();
+
+  rows.forEach(function(raw, rowIndex) {
+    raw = raw || {};
+    var displayRow = Number(raw.rowNumber || rowIndex + 2);
+    var lrn = normalizeLrn_(raw.lrn || raw.LRN || raw.studentId || raw.StudentID);
+    var fullName = String(raw.fullName || raw.FullName || raw.name || raw.Name || '').trim();
+    var section = String(raw.section || raw.Section || '').trim();
+    var status = normalize_(raw.status || raw.Status || 'active');
+    if (['active', 'inactive'].indexOf(status) === -1) status = 'active';
+
+    try {
+      validateLrn_(lrn);
+      if (!fullName) throw new Error('Full name is required.');
+      if (!section) throw new Error('Section is required.');
+      if (seen[lrn]) throw new Error('Duplicate LRN in the import file.');
+      seen[lrn] = true;
+
+      if (Object.prototype.hasOwnProperty.call(byLrn, lrn)) {
+        var existingIndex = byLrn[lrn];
+        var values = existingValues[existingIndex];
+        var existingRole = normalize_(values[index.Role]);
+        if (existingRole && existingRole !== 'student') {
+          throw new Error('This LRN is already attached to a non-student account.');
+        }
+        if (!updateExisting) {
+          skipped++;
+          return;
+        }
+
+        values[index.FullName] = fullName;
+        values[index.Role] = 'student';
+        values[index.StudentID] = lrn;
+        values[index.Section] = section;
+        values[index.Status] = status;
+        values[index.UpdatedAt] = now;
+        values[index.MustChangePassword] = false;
+        if (!values[index.Username]) values[index.Username] = makeUniqueStudentUsername_(lrn, usernames);
+        updated++;
+        return;
+      }
+
+      var username = makeUniqueStudentUsername_(lrn, usernames);
+      var object = {
+        UserID: makeId_('U'),
+        Username: username,
+        PasswordHash: 'STUDENT_ASSESSMENT_CODE_LOGIN_ONLY',
+        PasswordSalt: makeSalt_(),
+        FullName: fullName,
+        Role: 'student',
+        StudentID: lrn,
+        Section: section,
+        Status: status,
+        CreatedAt: now,
+        UpdatedAt: now,
+        LastLogin: '',
+        MustChangePassword: false
+      };
+      newRows.push(headers.map(function(header) {
+        return object[header] === undefined ? '' : object[header];
+      }));
+      byLrn[lrn] = existingValues.length + newRows.length - 1;
+      created++;
+    } catch (error) {
+      skipped++;
+      if (errors.length < 100) {
+        errors.push({
+          row: displayRow,
+          lrn: lrn,
+          message: error && error.message ? error.message : String(error)
+        });
+      }
+    }
+  });
+
+  if (updated && existingValues.length) {
+    sheet.getRange(2, 1, existingValues.length, headers.length).setValues(existingValues);
+  }
+  if (newRows.length) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, newRows.length, headers.length).setValues(newRows);
+  }
+
+  if (created || updated) touchVersion_('USERS_VERSION');
+  return {
+    ok: true,
+    totalRows: rows.length,
+    created: created,
+    updated: updated,
+    skipped: skipped,
+    errors: errors
+  };
+}
+
+function makeUniqueStudentUsername_(lrn, used) {
+  var base = normalizeUsername_('student-' + String(lrn || ''));
+  var candidate = base;
+  var suffix = 2;
+  while (used[candidate]) {
+    candidate = base + '-' + suffix;
+    suffix++;
+  }
+  used[candidate] = true;
+  return candidate;
+}
+
 
 function resetUserPassword(sessionToken, userId, newPassword) {
   requireSession_(sessionToken, ['admin']);
@@ -700,6 +878,17 @@ function saveForm(sessionToken, form) {
       ownerName = selectedOwner.FullName;
     }
 
+    var assessmentCode = normalizeAssessmentCode_(
+      form.assessmentCode || (existing ? existing.AssessmentCode : '')
+    );
+    if (!assessmentCode) assessmentCode = generateAssessmentCode_(ss, formId);
+    validateAssessmentCode_(assessmentCode);
+    var duplicateCode = sheetObjects_(formsSheet).find(function(item) {
+      return String(item.FormID || '') !== formId &&
+        normalizeAssessmentCode_(item.AssessmentCode) === assessmentCode;
+    });
+    if (duplicateCode) throw new Error('That assessment code is already being used.');
+
     var formObject = {
       FormID: formId,
       Title: String(form.title || '').trim(),
@@ -722,7 +911,8 @@ function saveForm(sessionToken, form) {
       OwnerName: ownerName,
       TargetSections: normalizeSectionList_(form.targetSections),
       QuestionCount: (form.questions || []).length,
-      ActivityType: normalizeActivityType_(form.activityType, form.isQuiz)
+      ActivityType: normalizeActivityType_(form.activityType, form.isQuiz),
+      AssessmentCode: assessmentCode
     };
 
     if (existingRow) writeObjectRow_(formsSheet, existingRow, formObject);
@@ -768,6 +958,7 @@ function listForms(sessionToken) {
       icon: r.Icon || '📘',
       isQuiz: toBool_(r.IsQuiz),
       activityType: normalizeActivityType_(r.ActivityType, toBool_(r.IsQuiz)),
+      assessmentCode: normalizeAssessmentCode_(r.AssessmentCode),
       status: r.Status || 'draft',
       limitOneResponse: toBool_(r.LimitOneResponse),
       showScore: toBool_(r.ShowScore),
@@ -940,13 +1131,16 @@ function responseRowForClient_(r) {
 
 function listPublishedForms(sessionToken) {
   var auth = requireSession_(sessionToken, ['student']);
-  var cacheKey = 'published_' + auth.user.UserID + '_' + getVersion_('FORMS_VERSION');
+  var scopeFormId = String(auth.session.AccessFormID || '');
+  if (!scopeFormId) throw new Error('Enter the assessment code and LRN again.');
+  var cacheKey = 'published_' + auth.user.UserID + '_' + scopeFormId + '_' + getVersion_('FORMS_VERSION');
   var cached = getJsonCache_(cacheKey);
   if (cached) return cached;
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var forms = sheetObjects_(ss.getSheetByName(APP.sheets.forms))
     .filter(function(r) {
+      if (scopeFormId && String(r.FormID || '') !== scopeFormId) return false;
       return String(r.Status) === 'published' && studentCanAccessForm_(auth.user, r);
     });
   var progress = getStudentProgressMap_(auth.user);
@@ -963,6 +1157,7 @@ function listPublishedForms(sessionToken) {
       icon: r.Icon || '📘',
       isQuiz: toBool_(r.IsQuiz),
       activityType: normalizeActivityType_(r.ActivityType, toBool_(r.IsQuiz)),
+      assessmentCode: normalizeAssessmentCode_(r.AssessmentCode),
       timeLimitMinutes: Math.max(0, Number(r.TimeLimitMinutes || 0)),
       antiCheatEnabled: toBool_(r.AntiCheatEnabled),
       maxViolations: Math.max(1, Number(r.MaxViolations || 3)),
@@ -984,6 +1179,7 @@ function listPublishedForms(sessionToken) {
 
 function getPublishedForm(sessionToken, formId) {
   var auth = requireSession_(sessionToken, ['student']);
+  requireAssessmentScope_(auth, formId);
   var data = getFormData_(String(formId || '').trim(), true);
   if (!data) throw new Error('Learning activity not found.');
   if (data.status !== 'published') throw new Error('This activity is not accepting responses.');
@@ -1012,13 +1208,14 @@ function publicStudentForm_(data) {
 
 function prepareOfflineActivity(sessionToken, formId) {
   var auth = requireSession_(sessionToken, ['student']);
+  requireAssessmentScope_(auth, formId);
   var form = getFormData_(String(formId || '').trim(), true);
   if (!form || form.status !== 'published') throw new Error('This activity is not available for offline download.');
   if (!studentCanAccessForm_(auth.user, form)) throw new Error('This activity is not assigned to your section.');
 
   var student = auth.user;
   var studentId = String(student.StudentID || '').trim();
-  if (!studentId) throw new Error('Your student account has no Student ID.');
+  if (!studentId) throw new Error('Your student record has no LRN.');
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var progress = getStudentProgressMap_(student);
@@ -1149,6 +1346,7 @@ function verifyOfflinePermit_(permit, attemptToken, form, user) {
 
 function beginAttempt(sessionToken, formId) {
   var auth = requireSession_(sessionToken, ['student']);
+  requireAssessmentScope_(auth, formId);
   var form = getFormData_(String(formId || ''), true);
   if (!form || form.status !== 'published') throw new Error('This activity is not accepting responses.');
   if (!studentCanAccessForm_(auth.user, form)) throw new Error('This activity is not assigned to your section.');
@@ -1157,7 +1355,7 @@ function beginAttempt(sessionToken, formId) {
   var studentId = String(student.StudentID || '').trim();
   var studentName = String(student.FullName || '').trim();
   var section = String(student.Section || '').trim();
-  if (!studentId) throw new Error('Your student account has no Student ID. Ask the administrator to update it.');
+  if (!studentId) throw new Error('Your student record has no LRN. Ask the administrator to update it.');
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var progress = getStudentProgressMap_(student);
@@ -1237,6 +1435,7 @@ function beginAttempt(sessionToken, formId) {
 function submitResponse(sessionToken, payload) {
   var auth = requireSession_(sessionToken, ['student']);
   if (!payload || !payload.formId) throw new Error('Missing activity ID.');
+  requireAssessmentScope_(auth, payload.formId);
 
   var form = getFormData_(String(payload.formId), true);
   if (!form) throw new Error('Learning activity not found.');
@@ -1255,7 +1454,7 @@ function submitResponse(sessionToken, payload) {
   var offlineQueuedAt = payload.offlineQueuedAt ? new Date(Number(payload.offlineQueuedAt)) : '';
   var syncedAt = new Date();
 
-  if (!studentId) throw new Error('Your student account has no Student ID.');
+  if (!studentId) throw new Error('Your student record has no LRN.');
   if (!clientSubmissionId) clientSubmissionId = makeId_('C');
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1277,7 +1476,7 @@ function submitResponse(sessionToken, payload) {
     attempt = rowObject_(attemptsSheet, attemptRow);
     if (String(attempt.FormID) !== form.formId) throw new Error('Invalid attempt record.');
     if (String(attempt.UserID || '') && String(attempt.UserID) !== String(auth.user.UserID)) throw new Error('This attempt belongs to another account.');
-    if (!String(attempt.UserID || '') && normalize_(attempt.StudentID) !== normalize_(studentId)) throw new Error('The Student ID does not match this attempt.');
+    if (!String(attempt.UserID || '') && normalize_(attempt.StudentID) !== normalize_(studentId)) throw new Error('The LRN does not match this attempt.');
     if (String(attempt.Status) === 'submitted') throw new Error('This attempt has already been submitted.');
 
     if (offlineMode) {
@@ -1775,6 +1974,7 @@ function getFormData_(formId, allowMissing) {
     icon: row.Icon || '📘',
     isQuiz: toBool_(row.IsQuiz),
     activityType: normalizeActivityType_(row.ActivityType, toBool_(row.IsQuiz)),
+    assessmentCode: normalizeAssessmentCode_(row.AssessmentCode),
     status: row.Status || 'draft',
     limitOneResponse: toBool_(row.LimitOneResponse),
     showScore: toBool_(row.ShowScore),
@@ -1797,6 +1997,17 @@ function requireFormPermission_(user, form) {
   if (normalize_(user.Role) === 'admin') return true;
   var owner = String(form.OwnerUserID || form.ownerUserId || '');
   if (owner !== String(user.UserID)) throw new Error('You do not have permission to manage this activity.');
+  return true;
+}
+
+
+function requireAssessmentScope_(auth, formId) {
+  if (!auth || normalize_(auth.user && auth.user.Role) !== 'student') return true;
+  var scoped = String(auth.session && auth.session.AccessFormID || '').trim();
+  if (!scoped) throw new Error('Enter the assessment code and LRN again.');
+  if (scoped !== String(formId || '').trim()) {
+    throw new Error('Enter the assessment code for this activity.');
+  }
   return true;
 }
 
@@ -1847,7 +2058,11 @@ function requireSession_(sessionToken, allowedRoles) {
     }
     return {
       user: cached.user,
-      session: { ExpiresAt: new Date(cached.expiresAt), LastSeenAt: new Date(cached.lastSeenAt || Date.now()) },
+      session: {
+        ExpiresAt: new Date(cached.expiresAt),
+        LastSeenAt: new Date(cached.lastSeenAt || Date.now()),
+        AccessFormID: String(cached.accessFormId || '')
+      },
       sessionHash: sessionHash,
       sessionRow: 0
     };
@@ -1886,7 +2101,7 @@ function requireSession_(sessionToken, allowedRoles) {
     lastSeenAt = now;
   }
 
-  cacheAuth_(sessionHash, user, expiresAt, lastSeenAt || now);
+  cacheAuth_(sessionHash, user, expiresAt, lastSeenAt || now, String(session.AccessFormID || ''));
   return { user: user, session: session, sessionHash: sessionHash, sessionRow: sessionRow };
 }
 
@@ -1960,13 +2175,14 @@ function authCacheKey_(sessionHash) {
   return 'auth_' + String(sessionHash || '');
 }
 
-function cacheAuth_(sessionHash, user, expiresAt, lastSeenAt) {
+function cacheAuth_(sessionHash, user, expiresAt, lastSeenAt, accessFormId) {
   var remainingSeconds = Math.max(1, Math.floor((Number(expiresAt) - Date.now()) / 1000));
   var ttl = Math.min(APP.authCacheSeconds, remainingSeconds);
   var payload = {
     user: user,
     expiresAt: Number(expiresAt),
-    lastSeenAt: Number(lastSeenAt || Date.now())
+    lastSeenAt: Number(lastSeenAt || Date.now()),
+    accessFormId: String(accessFormId || '')
   };
   putJsonCache_(authCacheKey_(sessionHash), payload, ttl);
 }
@@ -2082,6 +2298,93 @@ function percentageOf_(row) {
 
 function average_(numbers) {
   return numbers.length ? numbers.reduce(function(a, b) { return a + Number(b || 0); }, 0) / numbers.length : 0;
+}
+
+
+function normalizeLrn_(value) {
+  return String(value === undefined || value === null ? '' : value)
+    .trim()
+    .replace(/\D/g, '');
+}
+
+function validateLrn_(value) {
+  var lrn = normalizeLrn_(value);
+  if (!/^\d{6,20}$/.test(lrn)) {
+    throw new Error('LRN must contain 6–20 digits.');
+  }
+  return lrn;
+}
+
+function normalizeAssessmentCode_(value) {
+  return String(value || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function validateAssessmentCode_(value) {
+  var code = normalizeAssessmentCode_(value);
+  if (!/^[A-Z0-9][A-Z0-9-]{3,19}$/.test(code)) {
+    throw new Error('Assessment code must contain 4–20 letters, numbers, or hyphens.');
+  }
+  return code;
+}
+
+function generateAssessmentCode_(ss, ignoreFormId) {
+  var formsSheet = ss.getSheetByName(APP.sheets.forms);
+  var used = {};
+  sheetObjects_(formsSheet).forEach(function(item) {
+    if (String(item.FormID || '') === String(ignoreFormId || '')) return;
+    var code = normalizeAssessmentCode_(item.AssessmentCode);
+    if (code) used[code] = true;
+  });
+
+  var alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (var attempt = 0; attempt < 100; attempt++) {
+    var code = '';
+    for (var i = 0; i < 6; i++) {
+      code += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+    }
+    if (!used[code]) return code;
+  }
+  return 'A' + String(Date.now()).slice(-7);
+}
+
+function findFormByAssessmentCode_(ss, assessmentCode) {
+  var code = normalizeAssessmentCode_(assessmentCode);
+  if (!code) return null;
+  var formsSheet = ss.getSheetByName(APP.sheets.forms);
+  return sheetObjects_(formsSheet).find(function(item) {
+    return normalizeAssessmentCode_(item.AssessmentCode) === code;
+  }) || null;
+}
+
+function ensureAssessmentCodes_(ss) {
+  var sheet = ss.getSheetByName(APP.sheets.forms);
+  if (!sheet || sheet.getLastRow() < 2) return false;
+  var rows = sheetObjects_(sheet);
+  var used = {};
+  var changed = false;
+
+  rows.forEach(function(item) {
+    var row = findObjectRow_(sheet, 'FormID', item.FormID);
+    if (!row) return;
+
+    var code = normalizeAssessmentCode_(item.AssessmentCode);
+    if (!code || used[code]) {
+      code = generateAssessmentCode_(ss, item.FormID);
+      while (used[code]) code = generateAssessmentCode_(ss, item.FormID);
+      writeObjectRow_(sheet, row, { AssessmentCode: code, UpdatedAt: item.UpdatedAt || new Date() });
+      changed = true;
+    }
+    used[code] = true;
+  });
+
+  if (changed) touchVersion_('FORMS_VERSION');
+  return changed;
 }
 
 function normalizeActivityType_(value, isQuiz) {
