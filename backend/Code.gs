@@ -1,0 +1,1905 @@
+const APP = {
+  name: 'SenseLearn Classroom',
+  sessionHours: 12,
+  authCacheSeconds: 300,
+  dataCacheSeconds: 60,
+  formCacheSeconds: 120,
+  lastSeenWriteMinutes: 10,
+  offlinePackageDays: 7,
+  sheets: {
+    users: 'Users',
+    sessions: 'Sessions',
+    forms: 'Forms',
+    questions: 'Questions',
+    responses: 'Responses',
+    attempts: 'Attempts',
+    formStats: 'FormStats'
+  },
+  headers: {
+    Users: [
+      'UserID', 'Username', 'PasswordHash', 'PasswordSalt', 'FullName', 'Role',
+      'StudentID', 'Section', 'Status', 'CreatedAt', 'UpdatedAt', 'LastLogin',
+      'MustChangePassword'
+    ],
+    Sessions: [
+      'SessionTokenHash', 'UserID', 'Username', 'Role', 'CreatedAt',
+      'ExpiresAt', 'LastSeenAt', 'Status'
+    ],
+    Forms: [
+      'FormID', 'Title', 'Description', 'IsQuiz', 'Status',
+      'LimitOneResponse', 'ShowScore', 'CreatedAt', 'UpdatedAt',
+      'Subject', 'EstimatedMinutes', 'Accent', 'Icon',
+      'TimeLimitMinutes', 'AntiCheatEnabled', 'MaxViolations', 'RequireFullscreen',
+      'OwnerUserID', 'OwnerName', 'TargetSections'
+    ],
+    Questions: [
+      'FormID', 'QuestionID', 'Order', 'Type', 'Question',
+      'Required', 'OptionsJSON', 'AnswerJSON', 'Points'
+    ],
+    Responses: [
+      'Timestamp', 'FormID', 'ResponseID', 'StudentID', 'StudentName',
+      'Section', 'Score', 'TotalPoints', 'AnswersJSON',
+      'Percentage', 'DurationSeconds', 'AttemptToken', 'ViolationCount',
+      'ViolationDetailsJSON', 'AutoSubmitted', 'SubmissionReason',
+      'SubmittedByUserID', 'ClientSubmissionID', 'OfflineMode',
+      'OfflineQueuedAt', 'SyncedAt'
+    ],
+    Attempts: [
+      'AttemptToken', 'FormID', 'StudentID', 'StudentName', 'Section',
+      'StartedAt', 'DeadlineAt', 'Status', 'SubmittedAt', 'UserID',
+      'PreparedAt', 'PermitExpiresAt', 'OfflineStartedAt', 'Mode'
+    ],
+    FormStats: [
+      'FormID', 'ResponseCount', 'ScoredCount', 'PercentageSum',
+      'AveragePercentage', 'LastResponseAt'
+    ]
+  }
+};
+
+var RUNTIME = {
+  headerMaps: {},
+  sheetHeaders: {}
+};
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu(APP.name)
+    .addItem('Set up / update sheets', 'setupApp')
+    .addItem('Reset main admin password', 'resetMainAdminPasswordPrompt')
+    .addItem('Show app information', 'showAppInformation')
+    .addToUi();
+}
+
+function doGet() {
+  return HtmlService.createHtmlOutput(
+    '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>SenseLearn API</title><div style="font-family:system-ui;padding:32px;max-width:680px;margin:auto">' +
+    '<h1>SenseLearn API is running</h1><p>This deployment is the Google Sheets backend for the installable PWA.</p></div>'
+  ).setTitle(APP.name + ' API');
+}
+
+/**
+ * JSON API used by the installable PWA hosted on Vercel.
+ * The Vercel serverless proxy forwards same-origin requests here.
+ */
+function doPost(e) {
+  try {
+    var request = safeJson_(e && e.postData ? e.postData.contents : '', {});
+    var action = String(request.action || '').trim();
+    var args = Array.isArray(request.args) ? request.args : [];
+    var actions = {
+      login: login,
+      logout: logout,
+      bootstrapApp: bootstrapApp,
+      changeOwnPassword: changeOwnPassword,
+      listUsers: listUsers,
+      saveUser: saveUser,
+      resetUserPassword: resetUserPassword,
+      setUserStatus: setUserStatus,
+      saveForm: saveForm,
+      listForms: listForms,
+      getFormForEdit: getFormForEdit,
+      setFormStatus: setFormStatus,
+      deleteForm: deleteForm,
+      getResponses: getResponses,
+      listPublishedForms: listPublishedForms,
+      getPublishedForm: getPublishedForm,
+      prepareOfflineActivity: prepareOfflineActivity,
+      beginAttempt: beginAttempt,
+      submitResponse: submitResponse
+    };
+
+    if (!actions[action]) throw new Error('Unknown API action.');
+    var result = actions[action].apply(null, args);
+    return jsonOutput_({ ok: true, result: result });
+  } catch (error) {
+    return jsonOutput_({
+      ok: false,
+      error: error && error.message ? error.message : String(error)
+    });
+  }
+}
+
+function jsonOutput_(value) {
+  return ContentService
+    .createTextOutput(JSON.stringify(value))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function setupApp() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  Object.keys(APP.headers).forEach(function(name) {
+    ensureSheet_(ss, name, APP.headers[name]);
+  });
+
+  var props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('PASSWORD_PEPPER')) {
+    props.setProperty('PASSWORD_PEPPER', Utilities.getUuid() + Utilities.getUuid());
+  }
+
+  var admin = ensureDefaultAdmin_(ss);
+  migrateExistingOwnership_(ss, admin);
+  rebuildFormStats_(ss);
+  cleanupExpiredSessions_();
+
+  props.setProperty('APP_SCHEMA_READY', 'true');
+  if (!props.getProperty('FORMS_VERSION')) touchVersion_('FORMS_VERSION');
+  if (!props.getProperty('RESPONSES_VERSION')) touchVersion_('RESPONSES_VERSION');
+  if (!props.getProperty('USERS_VERSION')) touchVersion_('USERS_VERSION');
+
+  return {
+    ok: true,
+    appName: APP.name,
+    defaultAdminCreated: admin.created,
+    defaultUsername: admin.created ? 'admin' : ''
+  };
+}
+
+function ensureSheet_(ss, name, requiredHeaders) {
+  var sheet = ss.getSheetByName(name);
+  if (!sheet) sheet = ss.insertSheet(name);
+
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, requiredHeaders.length).setValues([requiredHeaders]);
+  } else {
+    var existingHeaders = sheet.getRange(1, 1, 1, Math.max(1, sheet.getLastColumn()))
+      .getValues()[0]
+      .map(String);
+    var missing = requiredHeaders.filter(function(h) { return existingHeaders.indexOf(h) === -1; });
+    if (missing.length) {
+      sheet.getRange(1, existingHeaders.length + 1, 1, missing.length).setValues([missing]);
+    }
+  }
+
+  sheet.setFrozenRows(1);
+  sheet.getRange(1, 1, 1, sheet.getLastColumn())
+    .setFontWeight('bold')
+    .setBackground('#1f2937')
+    .setFontColor('#ffffff');
+  sheet.autoResizeColumns(1, sheet.getLastColumn());
+  return sheet;
+}
+
+function ensureDefaultAdmin_(ss) {
+  var usersSheet = ss.getSheetByName(APP.sheets.users);
+  var users = sheetObjects_(usersSheet);
+  var admins = users.filter(function(u) {
+    return normalize_(u.Role) === 'admin';
+  });
+
+  if (admins.length) return { created: false, user: admins[0] };
+
+  var now = new Date();
+  var salt = makeSalt_();
+  var user = {
+    UserID: makeId_('U'),
+    Username: 'admin',
+    PasswordHash: hashPassword_('admin123', salt),
+    PasswordSalt: salt,
+    FullName: 'System Administrator',
+    Role: 'admin',
+    StudentID: '',
+    Section: '',
+    Status: 'active',
+    CreatedAt: now,
+    UpdatedAt: now,
+    LastLogin: '',
+    MustChangePassword: true
+  };
+  appendObject_(usersSheet, user);
+  return { created: true, user: user };
+}
+
+function migrateExistingOwnership_(ss, adminResult) {
+  var admin = adminResult.user || adminResult;
+  if (!admin || !admin.UserID) return;
+  var formsSheet = ss.getSheetByName(APP.sheets.forms);
+  var rows = sheetObjects_(formsSheet);
+  rows.forEach(function(form) {
+    if (!String(form.OwnerUserID || '').trim()) {
+      var row = findObjectRow_(formsSheet, 'FormID', form.FormID);
+      if (row) {
+        writeObjectRow_(formsSheet, row, {
+          OwnerUserID: admin.UserID,
+          OwnerName: admin.FullName,
+          TargetSections: form.TargetSections || ''
+        });
+      }
+    }
+  });
+}
+
+function showAppInformation() {
+  SpreadsheetApp.getUi().alert(
+    APP.name,
+    'Default login after first setup:\n\nUsername: admin\nPassword: admin123\n\nChange the password immediately after logging in.',
+    SpreadsheetApp.getUi().ButtonSet.OK
+  );
+}
+
+function resetMainAdminPasswordPrompt() {
+  setupApp();
+  var ui = SpreadsheetApp.getUi();
+  var response = ui.prompt(
+    'Reset Main Admin Password',
+    'Enter a new password with at least 8 characters:',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (response.getSelectedButton() !== ui.Button.OK) return;
+
+  var value = String(response.getResponseText() || '');
+  validatePassword_(value);
+
+  var usersSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  var users = sheetObjects_(usersSheet);
+  var admin = users.find(function(u) { return normalize_(u.Username) === 'admin'; }) ||
+    users.find(function(u) { return normalize_(u.Role) === 'admin'; });
+  if (!admin) throw new Error('No administrator account was found. Run setupApp first.');
+
+  var salt = makeSalt_();
+  var row = findObjectRow_(usersSheet, 'UserID', admin.UserID);
+  writeObjectRow_(usersSheet, row, {
+    PasswordSalt: salt,
+    PasswordHash: hashPassword_(value, salt),
+    MustChangePassword: false,
+    UpdatedAt: new Date()
+  });
+  revokeUserSessions_(admin.UserID);
+  ui.alert('Administrator password updated.');
+}
+
+// -----------------------------------------------------------------------------
+// Authentication and account management
+// -----------------------------------------------------------------------------
+
+function login(username, password) {
+  assertAppReady_();
+  maybeCleanupExpiredSessions_();
+  var uname = normalizeUsername_(username);
+  if (!uname || !password) throw new Error('Enter your username and password.');
+
+  var usersSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  var userRow = findObjectRow_(usersSheet, 'Username', uname);
+  var user = userRow ? rowObject_(usersSheet, userRow) : null;
+
+  if (!user || normalize_(user.Status) !== 'active') {
+    throw new Error('Incorrect username or password.');
+  }
+
+  var candidate = hashPassword_(String(password), String(user.PasswordSalt || ''));
+  if (candidate !== String(user.PasswordHash || '')) {
+    throw new Error('Incorrect username or password.');
+  }
+
+  var token = makeSessionToken_();
+  var now = new Date();
+  var expires = new Date(now.getTime() + APP.sessionHours * 60 * 60 * 1000);
+  var sessionsSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.sessions);
+  appendObject_(sessionsSheet, {
+    SessionTokenHash: hashToken_(token),
+    UserID: user.UserID,
+    Username: user.Username,
+    Role: normalize_(user.Role),
+    CreatedAt: now,
+    ExpiresAt: expires,
+    LastSeenAt: now,
+    Status: 'active'
+  });
+
+  if (userRow) writeObjectRow_(usersSheet, userRow, { LastLogin: now });
+
+  cacheAuth_(hashToken_(token), user, expires.getTime(), now.getTime());
+
+  return {
+    ok: true,
+    sessionToken: token,
+    expiresAt: expires.getTime(),
+    user: sanitizeUser_(user)
+  };
+}
+
+function logout(sessionToken) {
+  if (!sessionToken) return { ok: true };
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.sessions);
+  if (!sheet) return { ok: true };
+  var sessionHash = hashToken_(sessionToken);
+  var row = findObjectRow_(sheet, 'SessionTokenHash', sessionHash);
+  if (row) writeObjectRow_(sheet, row, { Status: 'revoked', LastSeenAt: new Date() });
+  clearAuthCacheByHash_(sessionHash);
+  return { ok: true };
+}
+
+function getCurrentUser(sessionToken) {
+  var auth = requireSession_(sessionToken);
+  return sanitizeUser_(auth.user);
+}
+
+function bootstrapApp(sessionToken) {
+  var auth = requireSession_(sessionToken);
+  var user = sanitizeUser_(auth.user);
+  var result = { user: user, forms: [] };
+
+  if (user.mustChangePassword) return result;
+  result.forms = user.role === 'student'
+    ? listPublishedForms(sessionToken)
+    : listForms(sessionToken);
+  return result;
+}
+
+function changeOwnPassword(sessionToken, currentPassword, newPassword) {
+  var auth = requireSession_(sessionToken);
+  validatePassword_(newPassword);
+
+  var user = auth.user;
+  var existingHash = hashPassword_(String(currentPassword || ''), String(user.PasswordSalt || ''));
+  if (existingHash !== String(user.PasswordHash || '')) {
+    throw new Error('Your current password is incorrect.');
+  }
+
+  var salt = makeSalt_();
+  var usersSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  var row = findObjectRow_(usersSheet, 'UserID', user.UserID);
+  writeObjectRow_(usersSheet, row, {
+    PasswordSalt: salt,
+    PasswordHash: hashPassword_(newPassword, salt),
+    MustChangePassword: false,
+    UpdatedAt: new Date()
+  });
+  revokeUserSessionsExcept_(user.UserID, auth.sessionHash);
+  clearAuthCacheByHash_(auth.sessionHash);
+  touchVersion_('USERS_VERSION');
+  return { ok: true };
+}
+
+function listUsers(sessionToken) {
+  requireSession_(sessionToken, ['admin']);
+  var cacheKey = 'users_' + getVersion_('USERS_VERSION');
+  var cached = getJsonCache_(cacheKey);
+  if (cached) return cached;
+
+  var users = sheetObjects_(SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users));
+  var result = users.map(sanitizeUser_).sort(function(a, b) {
+    var roleOrder = { admin: 1, teacher: 2, student: 3 };
+    var r = (roleOrder[a.role] || 9) - (roleOrder[b.role] || 9);
+    return r || a.fullName.localeCompare(b.fullName);
+  });
+  putJsonCache_(cacheKey, result, APP.dataCacheSeconds);
+  return result;
+}
+
+function saveUser(sessionToken, payload) {
+  var auth = requireSession_(sessionToken, ['admin']);
+  if (!payload) throw new Error('Account information is missing.');
+
+  var usersSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  var userId = String(payload.userId || '').trim();
+  var username = normalizeUsername_(payload.username);
+  var fullName = String(payload.fullName || '').trim();
+  var role = normalize_(payload.role);
+  var studentId = String(payload.studentId || '').trim();
+  var section = String(payload.section || '').trim();
+  var status = ['active', 'inactive'].indexOf(normalize_(payload.status)) >= 0
+    ? normalize_(payload.status) : 'active';
+  var password = String(payload.password || '');
+
+  if (!username) throw new Error('Username is required.');
+  if (!fullName) throw new Error('Full name is required.');
+  if (['admin', 'teacher', 'student'].indexOf(role) === -1) throw new Error('Select a valid account role.');
+  if (role === 'student' && !studentId) throw new Error('Student ID is required for student accounts.');
+  if (role === 'student' && !section) throw new Error('Section is required for student accounts.');
+
+  var users = sheetObjects_(usersSheet);
+  var duplicateUsername = users.find(function(u) {
+    return normalize_(u.Username) === normalize_(username) && String(u.UserID) !== userId;
+  });
+  if (duplicateUsername) throw new Error('That username is already being used.');
+
+  if (studentId) {
+    var duplicateStudentId = users.find(function(u) {
+      return normalize_(u.StudentID) === normalize_(studentId) && String(u.UserID) !== userId;
+    });
+    if (duplicateStudentId) throw new Error('That Student ID is already assigned to another account.');
+  }
+
+  var now = new Date();
+  if (userId) {
+    var row = findObjectRow_(usersSheet, 'UserID', userId);
+    if (!row) throw new Error('Account not found.');
+    var existing = rowObject_(usersSheet, row);
+
+    if (String(existing.UserID) === String(auth.user.UserID) && status !== 'active') {
+      throw new Error('You cannot deactivate your own administrator account.');
+    }
+    if (String(existing.UserID) === String(auth.user.UserID) && role !== 'admin') {
+      throw new Error('You cannot remove the administrator role from your own account.');
+    }
+    if (normalize_(existing.Role) === 'admin' && (role !== 'admin' || status !== 'active')) {
+      var activeAdmins = users.filter(function(u) {
+        return normalize_(u.Role) === 'admin' && normalize_(u.Status) === 'active';
+      });
+      if (activeAdmins.length <= 1) throw new Error('At least one active administrator account is required.');
+    }
+
+    var updates = {
+      Username: username,
+      FullName: fullName,
+      Role: role,
+      StudentID: role === 'student' ? studentId : '',
+      Section: role === 'student' ? section : '',
+      Status: status,
+      UpdatedAt: now
+    };
+    if (password) {
+      validatePassword_(password);
+      var newSalt = makeSalt_();
+      updates.PasswordSalt = newSalt;
+      updates.PasswordHash = hashPassword_(password, newSalt);
+      updates.MustChangePassword = Boolean(payload.mustChangePassword !== false);
+    }
+    writeObjectRow_(usersSheet, row, updates);
+    clearUserAuthCaches_(userId);
+    if (status !== 'active' || role !== normalize_(existing.Role) || password) revokeUserSessions_(userId);
+    touchVersion_('USERS_VERSION');
+    return { ok: true, userId: userId, updated: true };
+  }
+
+  validatePassword_(password);
+  var salt = makeSalt_();
+  var newUser = {
+    UserID: makeId_('U'),
+    Username: username,
+    PasswordHash: hashPassword_(password, salt),
+    PasswordSalt: salt,
+    FullName: fullName,
+    Role: role,
+    StudentID: role === 'student' ? studentId : '',
+    Section: role === 'student' ? section : '',
+    Status: status,
+    CreatedAt: now,
+    UpdatedAt: now,
+    LastLogin: '',
+    MustChangePassword: Boolean(payload.mustChangePassword !== false)
+  };
+  appendObject_(usersSheet, newUser);
+  touchVersion_('USERS_VERSION');
+  return { ok: true, userId: newUser.UserID, updated: false };
+}
+
+function resetUserPassword(sessionToken, userId, newPassword) {
+  requireSession_(sessionToken, ['admin']);
+  validatePassword_(newPassword);
+  var usersSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  var row = findObjectRow_(usersSheet, 'UserID', userId);
+  if (!row) throw new Error('Account not found.');
+  var salt = makeSalt_();
+  writeObjectRow_(usersSheet, row, {
+    PasswordSalt: salt,
+    PasswordHash: hashPassword_(newPassword, salt),
+    MustChangePassword: true,
+    UpdatedAt: new Date()
+  });
+  revokeUserSessions_(userId);
+  touchVersion_('USERS_VERSION');
+  return { ok: true };
+}
+
+function setUserStatus(sessionToken, userId, status) {
+  var auth = requireSession_(sessionToken, ['admin']);
+  var normalizedStatus = normalize_(status);
+  if (['active', 'inactive'].indexOf(normalizedStatus) === -1) throw new Error('Invalid account status.');
+  if (String(auth.user.UserID) === String(userId) && normalizedStatus !== 'active') {
+    throw new Error('You cannot deactivate your own administrator account.');
+  }
+  var usersSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  var row = findObjectRow_(usersSheet, 'UserID', userId);
+  if (!row) throw new Error('Account not found.');
+  var target = rowObject_(usersSheet, row);
+  if (normalize_(target.Role) === 'admin' && normalizedStatus !== 'active') {
+    var activeAdmins = sheetObjects_(usersSheet).filter(function(u) {
+      return normalize_(u.Role) === 'admin' && normalize_(u.Status) === 'active';
+    });
+    if (activeAdmins.length <= 1) throw new Error('At least one active administrator account is required.');
+  }
+  writeObjectRow_(usersSheet, row, { Status: normalizedStatus, UpdatedAt: new Date() });
+  if (normalizedStatus !== 'active') revokeUserSessions_(userId);
+  touchVersion_('USERS_VERSION');
+  return { ok: true };
+}
+
+// -----------------------------------------------------------------------------
+// Activities: administrators can access all; teachers access their own
+// -----------------------------------------------------------------------------
+
+function saveForm(sessionToken, form) {
+  var auth = requireSession_(sessionToken, ['admin', 'teacher']);
+  validateForm_(form);
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var formsSheet = ss.getSheetByName(APP.sheets.forms);
+    var questionsSheet = ss.getSheetByName(APP.sheets.questions);
+    var now = new Date();
+    var formId = String(form.formId || '').trim() || makeId_('F');
+    var existingRow = findObjectRow_(formsSheet, 'FormID', formId);
+    var existing = existingRow ? rowObject_(formsSheet, existingRow) : null;
+
+    if (existing) requireFormPermission_(auth.user, existing);
+
+    var status = ['draft', 'published', 'closed'].indexOf(form.status) >= 0 ? form.status : 'draft';
+    var ownerUserId = existing ? String(existing.OwnerUserID || '') : String(auth.user.UserID);
+    var ownerName = existing ? String(existing.OwnerName || '') : String(auth.user.FullName);
+
+    if (normalize_(auth.user.Role) === 'admin' && form.ownerUserId) {
+      var selectedOwner = getUserById_(String(form.ownerUserId));
+      if (!selectedOwner || ['admin', 'teacher'].indexOf(normalize_(selectedOwner.Role)) === -1) {
+        throw new Error('Selected activity owner is invalid.');
+      }
+      ownerUserId = selectedOwner.UserID;
+      ownerName = selectedOwner.FullName;
+    }
+
+    var formObject = {
+      FormID: formId,
+      Title: String(form.title || '').trim(),
+      Description: String(form.description || '').trim(),
+      IsQuiz: Boolean(form.isQuiz),
+      Status: status,
+      LimitOneResponse: form.limitOneResponse !== false,
+      ShowScore: Boolean(form.showScore),
+      CreatedAt: existing && existing.CreatedAt ? existing.CreatedAt : now,
+      UpdatedAt: now,
+      Subject: String(form.subject || 'General').trim() || 'General',
+      EstimatedMinutes: Math.max(1, Number(form.estimatedMinutes || 10)),
+      Accent: normalizeAccent_(form.accent),
+      Icon: String(form.icon || '📘').trim() || '📘',
+      TimeLimitMinutes: Math.max(0, Number(form.timeLimitMinutes || 0)),
+      AntiCheatEnabled: Boolean(form.antiCheatEnabled),
+      MaxViolations: Math.max(1, Number(form.maxViolations || 3)),
+      RequireFullscreen: Boolean(form.requireFullscreen),
+      OwnerUserID: ownerUserId,
+      OwnerName: ownerName,
+      TargetSections: normalizeSectionList_(form.targetSections)
+    };
+
+    if (existingRow) writeObjectRow_(formsSheet, existingRow, formObject);
+    else appendObject_(formsSheet, formObject);
+
+    replaceQuestions_(questionsSheet, formId, form.questions || []);
+    touchVersion_('FORMS_VERSION');
+    return { ok: true, formId: formId, status: status };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function listForms(sessionToken) {
+  var auth = requireSession_(sessionToken, ['admin', 'teacher']);
+  var cacheKey = 'forms_' + auth.user.UserID + '_' + getVersion_('FORMS_VERSION') + '_' + getVersion_('RESPONSES_VERSION');
+  var cached = getJsonCache_(cacheKey);
+  if (cached) return cached;
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var forms = sheetObjects_(ss.getSheetByName(APP.sheets.forms));
+  var statsByForm = {};
+  sheetObjects_(ss.getSheetByName(APP.sheets.formStats)).forEach(function(stat) {
+    statsByForm[String(stat.FormID || '')] = stat;
+  });
+
+  if (normalize_(auth.user.Role) !== 'admin') {
+    forms = forms.filter(function(r) { return String(r.OwnerUserID) === String(auth.user.UserID); });
+  }
+
+  var result = forms.map(function(r) {
+    var stat = statsByForm[String(r.FormID)] || {};
+    var scoredCount = Number(stat.ScoredCount || 0);
+    var avg = scoredCount > 0 ? Number(stat.AveragePercentage || 0) : null;
+
+    return {
+      formId: r.FormID,
+      title: r.Title,
+      description: r.Description,
+      subject: r.Subject || 'General',
+      estimatedMinutes: Number(r.EstimatedMinutes || 10),
+      accent: normalizeAccent_(r.Accent),
+      icon: r.Icon || '📘',
+      isQuiz: toBool_(r.IsQuiz),
+      status: r.Status || 'draft',
+      limitOneResponse: toBool_(r.LimitOneResponse),
+      showScore: toBool_(r.ShowScore),
+      timeLimitMinutes: Math.max(0, Number(r.TimeLimitMinutes || 0)),
+      antiCheatEnabled: toBool_(r.AntiCheatEnabled),
+      maxViolations: Math.max(1, Number(r.MaxViolations || 3)),
+      requireFullscreen: toBool_(r.RequireFullscreen),
+      ownerUserId: r.OwnerUserID,
+      ownerName: r.OwnerName || 'Unassigned',
+      targetSections: String(r.TargetSections || ''),
+      responseCount: Number(stat.ResponseCount || 0),
+      averagePercentage: avg === null ? null : Math.round(avg),
+      updatedAt: formatDate_(r.UpdatedAt)
+    };
+  }).reverse();
+
+  putJsonCache_(cacheKey, result, APP.dataCacheSeconds);
+  return result;
+}
+
+function getFormForEdit(sessionToken, formId) {
+  var auth = requireSession_(sessionToken, ['admin', 'teacher']);
+  var data = getFormData_(formId, false);
+  requireFormPermission_(auth.user, data);
+  return data;
+}
+
+function setFormStatus(sessionToken, formId, status) {
+  var auth = requireSession_(sessionToken, ['admin', 'teacher']);
+  if (['draft', 'published', 'closed'].indexOf(status) === -1) throw new Error('Invalid activity status.');
+
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.forms);
+  var row = findObjectRow_(sheet, 'FormID', formId);
+  if (!row) throw new Error('Activity not found.');
+  var form = rowObject_(sheet, row);
+  requireFormPermission_(auth.user, form);
+  writeObjectRow_(sheet, row, { Status: status, UpdatedAt: new Date() });
+  touchVersion_('FORMS_VERSION');
+  return { ok: true };
+}
+
+function deleteForm(sessionToken, formId) {
+  var auth = requireSession_(sessionToken, ['admin', 'teacher']);
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var formsSheet = ss.getSheetByName(APP.sheets.forms);
+  var formRow = findObjectRow_(formsSheet, 'FormID', formId);
+  if (!formRow) throw new Error('Activity not found.');
+  requireFormPermission_(auth.user, rowObject_(formsSheet, formRow));
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    deleteRowsMatchingHeader_(formsSheet, 'FormID', formId);
+    deleteRowsMatchingHeader_(ss.getSheetByName(APP.sheets.questions), 'FormID', formId);
+    deleteRowsMatchingHeader_(ss.getSheetByName(APP.sheets.formStats), 'FormID', formId);
+    touchVersion_('FORMS_VERSION');
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getResponses(sessionToken, formId) {
+  var auth = requireSession_(sessionToken, ['admin', 'teacher']);
+  var cleanFormId = String(formId || '').trim();
+  var cacheKey = 'responses_' + cleanFormId + '_' + getVersion_('FORMS_VERSION') + '_' + getVersion_('RESPONSES_VERSION');
+  var cached = getJsonCache_(cacheKey);
+  if (cached) {
+    requireFormPermission_(auth.user, cached.form);
+    return cached;
+  }
+
+  var form = getFormData_(cleanFormId, false);
+  requireFormPermission_(auth.user, form);
+
+  var rows = sheetObjects_(SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.responses))
+    .filter(function(r) { return String(r.FormID) === form.formId; })
+    .map(function(r) {
+      return {
+        timestamp: formatDate_(r.Timestamp),
+        responseId: r.ResponseID,
+        studentId: r.StudentID,
+        studentName: r.StudentName,
+        section: r.Section,
+        score: Number(r.Score || 0),
+        totalPoints: Number(r.TotalPoints || 0),
+        percentage: Number(r.TotalPoints || 0) > 0 ? Math.round(percentageOf_(r)) : null,
+        durationSeconds: Number(r.DurationSeconds || 0),
+        violationCount: Number(r.ViolationCount || 0),
+        violations: safeJson_(r.ViolationDetailsJSON, []),
+        autoSubmitted: toBool_(r.AutoSubmitted),
+        submissionReason: String(r.SubmissionReason || 'manual'),
+        offlineMode: toBool_(r.OfflineMode),
+        offlineQueuedAt: formatDate_(r.OfflineQueuedAt),
+        syncedAt: formatDate_(r.SyncedAt),
+        answers: safeJson_(r.AnswersJSON, {})
+      };
+    })
+    .reverse();
+
+  var scored = rows.filter(function(r) { return r.totalPoints > 0; });
+  var percentages = scored.map(function(r) { return r.percentage; });
+  var summary = {
+    responseCount: rows.length,
+    averagePercentage: percentages.length ? Math.round(average_(percentages)) : null,
+    highestPercentage: percentages.length ? Math.max.apply(null, percentages) : null,
+    lowestPercentage: percentages.length ? Math.min.apply(null, percentages) : null,
+    averageDurationSeconds: rows.length ? Math.round(average_(rows.map(function(r) { return r.durationSeconds || 0; }))) : 0
+  };
+
+  var result = { form: form, responses: rows, summary: summary };
+  putJsonCache_(cacheKey, result, APP.dataCacheSeconds);
+  return result;
+}
+
+// -----------------------------------------------------------------------------
+// Student activity flow
+// -----------------------------------------------------------------------------
+
+function listPublishedForms(sessionToken) {
+  var auth = requireSession_(sessionToken, ['student']);
+  var cacheKey = 'published_' + auth.user.UserID + '_' + getVersion_('FORMS_VERSION') + '_' + getVersion_('RESPONSES_VERSION');
+  var cached = getJsonCache_(cacheKey);
+  if (cached) return cached;
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var forms = sheetObjects_(ss.getSheetByName(APP.sheets.forms))
+    .filter(function(r) {
+      return String(r.Status) === 'published' && studentCanAccessForm_(auth.user, r);
+    });
+
+  var questionCounts = {};
+  sheetObjects_(ss.getSheetByName(APP.sheets.questions)).forEach(function(q) {
+    var formId = String(q.FormID || '');
+    questionCounts[formId] = (questionCounts[formId] || 0) + 1;
+  });
+
+  var latestByForm = {};
+  sheetObjects_(ss.getSheetByName(APP.sheets.responses)).forEach(function(r) {
+    if (!responseBelongsToUser_(r, auth.user)) return;
+    var formId = String(r.FormID || '');
+    var previous = latestByForm[formId];
+    if (!previous || new Date(r.Timestamp).getTime() > new Date(previous.Timestamp).getTime()) {
+      latestByForm[formId] = r;
+    }
+  });
+
+  var result = forms.map(function(r) {
+    var latest = latestByForm[String(r.FormID)] || null;
+    return {
+      formId: r.FormID,
+      title: r.Title,
+      description: r.Description,
+      subject: r.Subject || 'General',
+      estimatedMinutes: Number(r.EstimatedMinutes || 10),
+      accent: normalizeAccent_(r.Accent),
+      icon: r.Icon || '📘',
+      isQuiz: toBool_(r.IsQuiz),
+      timeLimitMinutes: Math.max(0, Number(r.TimeLimitMinutes || 0)),
+      antiCheatEnabled: toBool_(r.AntiCheatEnabled),
+      maxViolations: Math.max(1, Number(r.MaxViolations || 3)),
+      requireFullscreen: toBool_(r.RequireFullscreen),
+      questionCount: questionCounts[String(r.FormID)] || 0,
+      updatedAt: formatDate_(r.UpdatedAt || r.CreatedAt),
+      updatedAtMs: new Date(r.UpdatedAt || r.CreatedAt || 0).getTime(),
+      completed: Boolean(latest),
+      lastScore: latest && Number(latest.TotalPoints || 0) > 0 ? Number(latest.Score || 0) : null,
+      lastTotal: latest && Number(latest.TotalPoints || 0) > 0 ? Number(latest.TotalPoints || 0) : null,
+      lastPercentage: latest && Number(latest.TotalPoints || 0) > 0 ? Math.round(percentageOf_(latest)) : null,
+      completedAt: latest ? formatDate_(latest.Timestamp) : ''
+    };
+  }).reverse();
+
+  putJsonCache_(cacheKey, result, APP.dataCacheSeconds);
+  return result;
+}
+
+function getPublishedForm(sessionToken, formId) {
+  var auth = requireSession_(sessionToken, ['student']);
+  var data = getFormData_(String(formId || '').trim(), true);
+  if (!data) throw new Error('Learning activity not found.');
+  if (data.status !== 'published') throw new Error('This activity is not accepting responses.');
+  if (!studentCanAccessForm_(auth.user, data)) throw new Error('This activity is not assigned to your section.');
+  return publicStudentForm_(data);
+}
+
+function publicStudentForm_(data) {
+  var copy = {};
+  Object.keys(data || {}).forEach(function(key) {
+    if (key !== 'questions') copy[key] = data[key];
+  });
+  copy.questions = (data.questions || []).map(function(q) {
+    return {
+      questionId: q.questionId,
+      order: q.order,
+      type: q.type,
+      question: q.question,
+      required: q.required,
+      options: q.options,
+      points: q.points
+    };
+  });
+  return copy;
+}
+
+function prepareOfflineActivity(sessionToken, formId) {
+  var auth = requireSession_(sessionToken, ['student']);
+  var form = getFormData_(String(formId || '').trim(), true);
+  if (!form || form.status !== 'published') throw new Error('This activity is not available for offline download.');
+  if (!studentCanAccessForm_(auth.user, form)) throw new Error('This activity is not assigned to your section.');
+
+  var student = auth.user;
+  var studentId = String(student.StudentID || '').trim();
+  if (!studentId) throw new Error('Your student account has no Student ID.');
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var responseSheet = ss.getSheetByName(APP.sheets.responses);
+  if (form.limitOneResponse && sheetObjects_(responseSheet).some(function(r) {
+    return String(r.FormID) === form.formId && responseBelongsToUser_(r, student);
+  })) {
+    throw new Error('You have already completed this activity.');
+  }
+
+  var attemptsSheet = ss.getSheetByName(APP.sheets.attempts);
+  var now = new Date();
+  var existing = sheetObjects_(attemptsSheet)
+    .filter(function(a) {
+      var expiry = a.PermitExpiresAt ? new Date(a.PermitExpiresAt).getTime() : 0;
+      return String(a.FormID) === form.formId &&
+        String(a.UserID || '') === String(student.UserID) &&
+        String(a.Status) === 'prepared' && expiry > now.getTime();
+    })
+    .sort(function(a, b) { return new Date(b.PreparedAt || 0) - new Date(a.PreparedAt || 0); })[0] || null;
+
+  var attemptToken;
+  var issuedAt;
+  var expiresAt;
+  if (existing) {
+    attemptToken = String(existing.AttemptToken);
+    issuedAt = new Date(existing.PreparedAt).getTime();
+    expiresAt = new Date(existing.PermitExpiresAt).getTime();
+  } else {
+    attemptToken = makeId_('A');
+    issuedAt = now.getTime();
+    expiresAt = issuedAt + APP.offlinePackageDays * 24 * 60 * 60 * 1000;
+    appendObject_(attemptsSheet, {
+      AttemptToken: attemptToken,
+      FormID: form.formId,
+      StudentID: studentId,
+      StudentName: String(student.FullName || '').trim(),
+      Section: String(student.Section || '').trim(),
+      StartedAt: '',
+      DeadlineAt: '',
+      Status: 'prepared',
+      SubmittedAt: '',
+      UserID: student.UserID,
+      PreparedAt: new Date(issuedAt),
+      PermitExpiresAt: new Date(expiresAt),
+      OfflineStartedAt: '',
+      Mode: 'offline_prepared'
+    });
+  }
+
+  var permit = {
+    version: 1,
+    attemptToken: attemptToken,
+    formId: form.formId,
+    userId: student.UserID,
+    issuedAt: issuedAt,
+    expiresAt: expiresAt,
+    formFingerprint: offlineFormFingerprint_(form)
+  };
+  permit.signature = offlinePermitSignature_(permit);
+
+  return {
+    ok: true,
+    packageVersion: 1,
+    form: publicStudentForm_(form),
+    attemptToken: attemptToken,
+    permit: permit,
+    preparedAt: issuedAt,
+    expiresAt: expiresAt
+  };
+}
+
+function offlineFormFingerprint_(form) {
+  var snapshot = {
+    formId: form.formId,
+    isQuiz: form.isQuiz,
+    limitOneResponse: form.limitOneResponse,
+    showScore: form.showScore,
+    timeLimitMinutes: form.timeLimitMinutes,
+    antiCheatEnabled: form.antiCheatEnabled,
+    maxViolations: form.maxViolations,
+    requireFullscreen: form.requireFullscreen,
+    targetSections: form.targetSections,
+    questions: (form.questions || []).map(function(q) {
+      return {
+        questionId: q.questionId,
+        order: q.order,
+        type: q.type,
+        question: q.question,
+        required: q.required,
+        options: q.options,
+        answer: q.answer,
+        points: q.points
+      };
+    })
+  };
+  var bytes = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    JSON.stringify(snapshot),
+    Utilities.Charset.UTF_8
+  );
+  return Utilities.base64EncodeWebSafe(bytes);
+}
+
+function offlinePermitSignature_(permit) {
+  var message = [
+    permit.version,
+    permit.attemptToken,
+    permit.formId,
+    permit.userId,
+    permit.issuedAt,
+    permit.expiresAt,
+    permit.formFingerprint
+  ].join('|');
+  var key = PropertiesService.getScriptProperties().getProperty('PASSWORD_PEPPER') || '';
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(message, key));
+}
+
+function verifyOfflinePermit_(permit, attemptToken, form, user) {
+  if (!permit || typeof permit !== 'object') throw new Error('The offline permit is missing. Download the activity again.');
+  if (Number(permit.version || 0) !== 1) throw new Error('Unsupported offline package version.');
+  if (String(permit.attemptToken || '') !== String(attemptToken || '')) throw new Error('The offline attempt token is invalid.');
+  if (String(permit.formId || '') !== String(form.formId || '')) throw new Error('The offline permit is for another activity.');
+  if (String(permit.userId || '') !== String(user.UserID || '')) throw new Error('The offline package belongs to another account.');
+  if (String(permit.formFingerprint || '') !== offlineFormFingerprint_(form)) throw new Error('This activity was updated. Download the latest offline copy.');
+  var expected = offlinePermitSignature_(permit);
+  if (String(expected) !== String(permit.signature || '')) throw new Error('The offline permit could not be verified.');
+  return true;
+}
+
+function beginAttempt(sessionToken, formId) {
+  var auth = requireSession_(sessionToken, ['student']);
+  var form = getFormData_(String(formId || ''), true);
+  if (!form || form.status !== 'published') throw new Error('This activity is not accepting responses.');
+  if (!studentCanAccessForm_(auth.user, form)) throw new Error('This activity is not assigned to your section.');
+
+  var student = auth.user;
+  var studentId = String(student.StudentID || '').trim();
+  var studentName = String(student.FullName || '').trim();
+  var section = String(student.Section || '').trim();
+  if (!studentId) throw new Error('Your student account has no Student ID. Ask the administrator to update it.');
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var responseSheet = ss.getSheetByName(APP.sheets.responses);
+  if (form.limitOneResponse && sheetObjects_(responseSheet).some(function(r) {
+    return String(r.FormID) === form.formId && responseBelongsToUser_(r, student);
+  })) {
+    throw new Error('You have already completed this activity.');
+  }
+
+  var attemptsSheet = ss.getSheetByName(APP.sheets.attempts);
+  var now = new Date();
+  var attempts = sheetObjects_(attemptsSheet)
+    .filter(function(a) {
+      return String(a.FormID) === form.formId &&
+        (String(a.UserID || '') === String(student.UserID) || normalize_(a.StudentID) === normalize_(studentId));
+    })
+    .sort(function(a, b) {
+      return new Date(b.StartedAt || b.PreparedAt || 0) - new Date(a.StartedAt || a.PreparedAt || 0);
+    });
+
+  var existingStarted = attempts.find(function(a) { return String(a.Status) === 'started'; }) || null;
+  if (existingStarted) {
+    var oldDeadline = existingStarted.DeadlineAt ? new Date(existingStarted.DeadlineAt) : null;
+    if (!oldDeadline || oldDeadline.getTime() > now.getTime()) {
+      return {
+        ok: true,
+        attemptToken: existingStarted.AttemptToken,
+        startedAt: new Date(existingStarted.StartedAt).getTime(),
+        deadlineAt: oldDeadline ? oldDeadline.getTime() : null
+      };
+    }
+  }
+
+  var prepared = attempts.find(function(a) {
+    return String(a.Status) === 'prepared' &&
+      a.PermitExpiresAt && new Date(a.PermitExpiresAt).getTime() > now.getTime();
+  }) || null;
+
+  var attemptToken = prepared ? String(prepared.AttemptToken) : makeId_('A');
+  var deadlineAt = form.timeLimitMinutes > 0
+    ? new Date(now.getTime() + form.timeLimitMinutes * 60 * 1000)
+    : '';
+
+  if (prepared) {
+    var preparedRow = findObjectRow_(attemptsSheet, 'AttemptToken', attemptToken);
+    writeObjectRow_(attemptsSheet, preparedRow, {
+      StartedAt: now,
+      DeadlineAt: deadlineAt,
+      Status: 'started',
+      Mode: 'online_started'
+    });
+  } else {
+    appendObject_(attemptsSheet, {
+      AttemptToken: attemptToken,
+      FormID: form.formId,
+      StudentID: studentId,
+      StudentName: studentName,
+      Section: section,
+      StartedAt: now,
+      DeadlineAt: deadlineAt,
+      Status: 'started',
+      SubmittedAt: '',
+      UserID: student.UserID,
+      PreparedAt: '',
+      PermitExpiresAt: '',
+      OfflineStartedAt: '',
+      Mode: 'online_started'
+    });
+  }
+
+  return {
+    ok: true,
+    attemptToken: attemptToken,
+    startedAt: now.getTime(),
+    deadlineAt: deadlineAt ? deadlineAt.getTime() : null
+  };
+}
+
+function submitResponse(sessionToken, payload) {
+  var auth = requireSession_(sessionToken, ['student']);
+  if (!payload || !payload.formId) throw new Error('Missing activity ID.');
+
+  var form = getFormData_(String(payload.formId), true);
+  if (!form) throw new Error('Learning activity not found.');
+  if (!studentCanAccessForm_(auth.user, form)) throw new Error('This activity is not assigned to your section.');
+
+  var studentId = String(auth.user.StudentID || '').trim();
+  var studentName = String(auth.user.FullName || '').trim();
+  var section = String(auth.user.Section || '').trim();
+  var clientDurationSeconds = Math.max(0, Math.round(Number(payload.durationSeconds || 0)));
+  var attemptToken = String(payload.attemptToken || '').trim();
+  var violations = Array.isArray(payload.violations) ? payload.violations.slice(0, 100) : [];
+  var autoSubmitted = Boolean(payload.autoSubmitted);
+  var submissionReason = String(payload.submissionReason || (autoSubmitted ? 'automatic' : 'manual')).trim();
+  var clientSubmissionId = String(payload.clientSubmissionId || '').trim();
+  var offlineMode = Boolean(payload.offlineMode);
+  var offlineQueuedAt = payload.offlineQueuedAt ? new Date(Number(payload.offlineQueuedAt)) : '';
+  var syncedAt = new Date();
+
+  if (!studentId) throw new Error('Your student account has no Student ID.');
+  if (!clientSubmissionId) clientSubmissionId = makeId_('C');
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var responseSheet = ss.getSheetByName(APP.sheets.responses);
+  var attemptsSheet = ss.getSheetByName(APP.sheets.attempts);
+  var existingResponses = sheetObjects_(responseSheet);
+
+  var duplicate = existingResponses.find(function(r) {
+    return String(r.ClientSubmissionID || '') === clientSubmissionId && responseBelongsToUser_(r, auth.user);
+  });
+  if (duplicate) return responseResultFromRow_(form, duplicate, true);
+
+  var durationSeconds = clientDurationSeconds;
+  var attemptRow = 0;
+  var attempt = null;
+  if (attemptToken) {
+    attemptRow = findObjectRow_(attemptsSheet, 'AttemptToken', attemptToken);
+    if (!attemptRow) throw new Error('The attempt record could not be verified. Reopen or download the activity again.');
+    attempt = rowObject_(attemptsSheet, attemptRow);
+    if (String(attempt.FormID) !== form.formId) throw new Error('Invalid attempt record.');
+    if (String(attempt.UserID || '') && String(attempt.UserID) !== String(auth.user.UserID)) throw new Error('This attempt belongs to another account.');
+    if (!String(attempt.UserID || '') && normalize_(attempt.StudentID) !== normalize_(studentId)) throw new Error('The Student ID does not match this attempt.');
+    if (String(attempt.Status) === 'submitted') throw new Error('This attempt has already been submitted.');
+
+    if (offlineMode) {
+      verifyOfflinePermit_(payload.offlinePermit, attemptToken, form, auth.user);
+      if (['prepared', 'started'].indexOf(String(attempt.Status)) === -1) throw new Error('This offline attempt is no longer valid.');
+
+      var offlineStartedMs = Number(payload.offlineStartedAt || 0);
+      var offlineSubmittedMs = Number(payload.offlineSubmittedAt || 0);
+      var permitIssued = Number(payload.offlinePermit.issuedAt || 0);
+      var permitExpires = Number(payload.offlinePermit.expiresAt || 0);
+      var tolerance = 5 * 60 * 1000;
+      if (!offlineStartedMs || !offlineSubmittedMs || offlineSubmittedMs < offlineStartedMs) {
+        throw new Error('The offline timer record is invalid.');
+      }
+      if (offlineStartedMs < permitIssued - tolerance || offlineStartedMs > syncedAt.getTime() + tolerance) {
+        throw new Error('The offline start time could not be verified.');
+      }
+      if (offlineStartedMs > permitExpires || offlineSubmittedMs > permitExpires + tolerance) {
+        throw new Error('The offline package expired before submission.');
+      }
+
+      durationSeconds = Math.max(0, Math.round((offlineSubmittedMs - offlineStartedMs) / 1000));
+      if (form.timeLimitMinutes > 0 && durationSeconds >= form.timeLimitMinutes * 60) {
+        submissionReason = 'time_expired';
+        autoSubmitted = true;
+      }
+    } else {
+      if (String(attempt.Status) !== 'started') throw new Error('This attempt has not been started online.');
+      var startedAt = new Date(attempt.StartedAt);
+      var clientSubmittedMs = Number(payload.clientSubmittedAt || 0);
+      var nowMs = Date.now();
+      var effectiveSubmittedMs = clientSubmittedMs >= startedAt.getTime() && clientSubmittedMs <= nowMs + 5 * 60 * 1000
+        ? clientSubmittedMs
+        : nowMs;
+      durationSeconds = Math.max(0, Math.round((effectiveSubmittedMs - startedAt.getTime()) / 1000));
+      var deadline = attempt.DeadlineAt ? new Date(attempt.DeadlineAt) : null;
+      if (deadline && effectiveSubmittedMs >= deadline.getTime()) {
+        submissionReason = 'time_expired';
+        autoSubmitted = true;
+      }
+    }
+  } else if (form.timeLimitMinutes > 0 || form.antiCheatEnabled) {
+    throw new Error('A verified attempt is required. Reopen or download the activity and begin again.');
+  }
+
+  if (form.status !== 'published' && !attempt) {
+    throw new Error('This activity is no longer accepting responses.');
+  }
+
+  if (form.limitOneResponse && existingResponses.some(function(r) {
+    return String(r.FormID) === form.formId && responseBelongsToUser_(r, auth.user);
+  })) {
+    throw new Error('You have already completed this activity.');
+  }
+
+  var answers = payload.answers || {};
+  var missing = [];
+  form.questions.forEach(function(q) {
+    if (!q.required) return;
+    var value = answers[q.questionId];
+    var emptyArray = Array.isArray(value) && value.length === 0;
+    if (value === undefined || value === null || String(value).trim() === '' || emptyArray) {
+      missing.push(q.question);
+    }
+  });
+  var forcedSubmission = autoSubmitted || submissionReason === 'time_expired' || submissionReason === 'violation_limit';
+  if (missing.length && !forcedSubmission) throw new Error('Please answer all required questions.');
+
+  var score = 0;
+  var totalPoints = 0;
+  form.questions.forEach(function(q) {
+    var points = Number(q.points || 0);
+    if (form.isQuiz && points > 0) totalPoints += points;
+    if (form.isQuiz && points > 0 && isCorrect_(q.type, answers[q.questionId], q.answer)) score += points;
+  });
+
+  var percentage = totalPoints > 0 ? Math.round((score / totalPoints) * 100) : '';
+  var responseId = makeId_('R');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var freshResponses = sheetObjects_(responseSheet);
+    var freshDuplicate = freshResponses.find(function(r) {
+      return String(r.ClientSubmissionID || '') === clientSubmissionId && responseBelongsToUser_(r, auth.user);
+    });
+    if (freshDuplicate) return responseResultFromRow_(form, freshDuplicate, true);
+    if (form.limitOneResponse && freshResponses.some(function(r) {
+      return String(r.FormID) === form.formId && responseBelongsToUser_(r, auth.user);
+    })) {
+      throw new Error('You have already completed this activity.');
+    }
+
+    var submittedAt = new Date();
+    appendObject_(responseSheet, {
+      Timestamp: submittedAt,
+      FormID: form.formId,
+      ResponseID: responseId,
+      StudentID: studentId,
+      StudentName: studentName,
+      Section: section,
+      Score: score,
+      TotalPoints: totalPoints,
+      AnswersJSON: JSON.stringify(answers),
+      Percentage: percentage,
+      DurationSeconds: durationSeconds,
+      AttemptToken: attemptToken,
+      ViolationCount: violations.length,
+      ViolationDetailsJSON: JSON.stringify(violations),
+      AutoSubmitted: forcedSubmission,
+      SubmissionReason: submissionReason,
+      SubmittedByUserID: auth.user.UserID,
+      ClientSubmissionID: clientSubmissionId,
+      OfflineMode: offlineMode,
+      OfflineQueuedAt: offlineQueuedAt,
+      SyncedAt: syncedAt
+    });
+    if (attemptRow) {
+      var attemptUpdate = { Status: 'submitted', SubmittedAt: submittedAt };
+      if (offlineMode) {
+        attemptUpdate.OfflineStartedAt = new Date(Number(payload.offlineStartedAt));
+        attemptUpdate.StartedAt = new Date(Number(payload.offlineStartedAt));
+        attemptUpdate.DeadlineAt = form.timeLimitMinutes > 0
+          ? new Date(Number(payload.offlineStartedAt) + form.timeLimitMinutes * 60 * 1000)
+          : '';
+        attemptUpdate.Mode = 'offline_submitted';
+      }
+      writeObjectRow_(attemptsSheet, attemptRow, attemptUpdate);
+    }
+    updateFormStats_(ss.getSheetByName(APP.sheets.formStats), form.formId, totalPoints > 0 ? percentage : null, submittedAt);
+    touchVersion_('RESPONSES_VERSION');
+  } finally {
+    lock.releaseLock();
+  }
+
+  return {
+    ok: true,
+    responseId: responseId,
+    title: form.title,
+    score: form.isQuiz && form.showScore ? score : null,
+    totalPoints: form.isQuiz && form.showScore ? totalPoints : null,
+    percentage: form.isQuiz && form.showScore && totalPoints > 0 ? percentage : null,
+    message: offlineMode
+      ? 'Your offline submission was synchronized successfully.'
+      : (forcedSubmission
+        ? (submissionReason === 'time_expired'
+          ? 'Time expired. Your saved answers were submitted automatically.'
+          : 'Your saved answers were submitted automatically.')
+        : (form.isQuiz && !form.showScore
+          ? 'Your work was submitted. Your teacher will release the score.'
+          : 'Your work was submitted successfully.')),
+    autoSubmitted: forcedSubmission,
+    submissionReason: submissionReason,
+    violationCount: violations.length,
+    offlineMode: offlineMode,
+    duplicate: false
+  };
+}
+
+function responseResultFromRow_(form, row, duplicate) {
+  var totalPoints = Number(row.TotalPoints || 0);
+  var score = Number(row.Score || 0);
+  var percentage = totalPoints > 0 ? Math.round(percentageOf_(row)) : null;
+  return {
+    ok: true,
+    responseId: row.ResponseID,
+    title: form.title,
+    score: form.isQuiz && form.showScore ? score : null,
+    totalPoints: form.isQuiz && form.showScore ? totalPoints : null,
+    percentage: form.isQuiz && form.showScore ? percentage : null,
+    message: 'This submission was already synchronized.',
+    autoSubmitted: toBool_(row.AutoSubmitted),
+    submissionReason: String(row.SubmissionReason || 'manual'),
+    violationCount: Number(row.ViolationCount || 0),
+    offlineMode: toBool_(row.OfflineMode),
+    duplicate: Boolean(duplicate)
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Data helpers
+// -----------------------------------------------------------------------------
+
+function rebuildFormStats_(ss) {
+  var statsSheet = ss.getSheetByName(APP.sheets.formStats);
+  var responsesSheet = ss.getSheetByName(APP.sheets.responses);
+  if (!statsSheet || !responsesSheet) return;
+
+  var grouped = {};
+  sheetObjects_(responsesSheet).forEach(function(response) {
+    var formId = String(response.FormID || '').trim();
+    if (!formId) return;
+    if (!grouped[formId]) {
+      grouped[formId] = {
+        FormID: formId,
+        ResponseCount: 0,
+        ScoredCount: 0,
+        PercentageSum: 0,
+        AveragePercentage: '',
+        LastResponseAt: ''
+      };
+    }
+
+    var stat = grouped[formId];
+    stat.ResponseCount += 1;
+    if (Number(response.TotalPoints || 0) > 0) {
+      stat.ScoredCount += 1;
+      stat.PercentageSum += percentageOf_(response);
+    }
+    if (!stat.LastResponseAt || new Date(response.Timestamp).getTime() > new Date(stat.LastResponseAt).getTime()) {
+      stat.LastResponseAt = response.Timestamp;
+    }
+  });
+
+  if (statsSheet.getLastRow() > 1) {
+    statsSheet.getRange(2, 1, statsSheet.getLastRow() - 1, statsSheet.getLastColumn()).clearContent();
+  }
+
+  var headers = getSheetHeaders_(statsSheet);
+  var rows = Object.keys(grouped).map(function(formId) {
+    var stat = grouped[formId];
+    stat.AveragePercentage = stat.ScoredCount
+      ? Math.round((stat.PercentageSum / stat.ScoredCount) * 100) / 100
+      : '';
+    return headers.map(function(header) {
+      return stat[header] === undefined ? '' : stat[header];
+    });
+  });
+
+  if (rows.length) {
+    statsSheet.getRange(2, 1, rows.length, headers.length).setValues(rows);
+  }
+}
+
+function updateFormStats_(statsSheet, formId, percentage, timestamp) {
+  var row = findObjectRow_(statsSheet, 'FormID', formId);
+  if (!row) {
+    appendObject_(statsSheet, {
+      FormID: formId,
+      ResponseCount: 1,
+      ScoredCount: percentage === null ? 0 : 1,
+      PercentageSum: percentage === null ? 0 : Number(percentage),
+      AveragePercentage: percentage === null ? '' : Number(percentage),
+      LastResponseAt: timestamp
+    });
+    return;
+  }
+
+  var current = rowObject_(statsSheet, row);
+  var responseCount = Number(current.ResponseCount || 0) + 1;
+  var scoredCount = Number(current.ScoredCount || 0);
+  var percentageSum = Number(current.PercentageSum || 0);
+
+  if (percentage !== null) {
+    scoredCount += 1;
+    percentageSum += Number(percentage);
+  }
+
+  writeObjectRow_(statsSheet, row, {
+    ResponseCount: responseCount,
+    ScoredCount: scoredCount,
+    PercentageSum: percentageSum,
+    AveragePercentage: scoredCount ? Math.round((percentageSum / scoredCount) * 100) / 100 : '',
+    LastResponseAt: timestamp
+  });
+}
+
+function validateForm_(form) {
+  if (!form) throw new Error('Activity data is missing.');
+  if (!String(form.title || '').trim()) throw new Error('Activity title is required.');
+  if (!Array.isArray(form.questions) || form.questions.length === 0) throw new Error('Add at least one question.');
+
+  form.questions.forEach(function(q, index) {
+    if (!String(q.question || '').trim()) throw new Error('Question ' + (index + 1) + ' is blank.');
+    var type = String(q.type || 'multiple_choice');
+    if (['multiple_choice', 'checkbox', 'dropdown'].indexOf(type) >= 0) {
+      var options = (q.options || []).map(function(v) { return String(v).trim(); }).filter(Boolean);
+      if (options.length < 2) throw new Error('Question ' + (index + 1) + ' needs at least two choices.');
+    }
+  });
+}
+
+function replaceQuestions_(sheet, formId, questions) {
+  deleteRowsMatchingHeader_(sheet, 'FormID', formId);
+  if (!questions.length) return;
+
+  var headers = getSheetHeaders_(sheet);
+  var values = questions.map(function(q, index) {
+    var type = String(q.type || 'multiple_choice');
+    var options = (q.options || []).map(function(v) { return String(v).trim(); }).filter(Boolean);
+    var answer = q.answer;
+    if (type === 'checkbox' && !Array.isArray(answer)) answer = answer ? [answer] : [];
+    if (type !== 'checkbox' && Array.isArray(answer)) answer = answer[0] || '';
+
+    var object = {
+      FormID: formId,
+      QuestionID: q.questionId || makeId_('Q'),
+      Order: index + 1,
+      Type: type,
+      Question: String(q.question || '').trim(),
+      Required: Boolean(q.required),
+      OptionsJSON: JSON.stringify(options),
+      AnswerJSON: JSON.stringify(answer === undefined ? '' : answer),
+      Points: Number(q.points || 0)
+    };
+    return headers.map(function(h) { return object[h] === undefined ? '' : object[h]; });
+  });
+
+  sheet.getRange(sheet.getLastRow() + 1, 1, values.length, headers.length).setValues(values);
+}
+
+function getFormData_(formId, allowMissing) {
+  var cleanFormId = String(formId || '').trim();
+  var cacheKey = 'form_' + cleanFormId + '_' + getVersion_('FORMS_VERSION');
+  var cached = getJsonCache_(cacheKey);
+  if (cached) return cached;
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var formsSheet = ss.getSheetByName(APP.sheets.forms);
+  var formRow = findObjectRow_(formsSheet, 'FormID', cleanFormId);
+  var row = formRow ? rowObject_(formsSheet, formRow) : null;
+
+  if (!row) {
+    if (allowMissing) return null;
+    throw new Error('Activity not found.');
+  }
+
+  var questions = sheetObjects_(ss.getSheetByName(APP.sheets.questions))
+    .filter(function(q) { return String(q.FormID) === cleanFormId; })
+    .map(function(q) {
+      return {
+        questionId: q.QuestionID,
+        order: Number(q.Order || 0),
+        type: q.Type,
+        question: q.Question,
+        required: toBool_(q.Required),
+        options: safeJson_(q.OptionsJSON, []),
+        answer: safeJson_(q.AnswerJSON, ''),
+        points: Number(q.Points || 0)
+      };
+    })
+    .sort(function(a, b) { return a.order - b.order; });
+
+  var result = {
+    formId: row.FormID,
+    title: row.Title,
+    description: row.Description,
+    subject: row.Subject || 'General',
+    estimatedMinutes: Number(row.EstimatedMinutes || 10),
+    accent: normalizeAccent_(row.Accent),
+    icon: row.Icon || '📘',
+    isQuiz: toBool_(row.IsQuiz),
+    status: row.Status || 'draft',
+    limitOneResponse: toBool_(row.LimitOneResponse),
+    showScore: toBool_(row.ShowScore),
+    timeLimitMinutes: Math.max(0, Number(row.TimeLimitMinutes || 0)),
+    antiCheatEnabled: toBool_(row.AntiCheatEnabled),
+    maxViolations: Math.max(1, Number(row.MaxViolations || 3)),
+    requireFullscreen: toBool_(row.RequireFullscreen),
+    ownerUserId: row.OwnerUserID,
+    ownerName: row.OwnerName || 'Unassigned',
+    targetSections: String(row.TargetSections || ''),
+    version: row.UpdatedAt ? new Date(row.UpdatedAt).getTime() : 0,
+    questions: questions
+  };
+
+  putJsonCache_(cacheKey, result, APP.formCacheSeconds);
+  return result;
+}
+
+function requireFormPermission_(user, form) {
+  if (normalize_(user.Role) === 'admin') return true;
+  var owner = String(form.OwnerUserID || form.ownerUserId || '');
+  if (owner !== String(user.UserID)) throw new Error('You do not have permission to manage this activity.');
+  return true;
+}
+
+function studentCanAccessForm_(student, form) {
+  var raw = String(form.TargetSections || form.targetSections || '').trim();
+  if (!raw || normalize_(raw) === 'all') return true;
+  var allowed = raw.split(',').map(normalize_).filter(Boolean);
+  return allowed.indexOf(normalize_(student.Section)) >= 0;
+}
+
+function responseBelongsToUser_(response, user) {
+  if (String(response.SubmittedByUserID || '') && String(response.SubmittedByUserID) === String(user.UserID)) return true;
+  return normalize_(response.StudentID) === normalize_(user.StudentID);
+}
+
+function getUserById_(userId) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.users);
+  var row = findObjectRow_(sheet, 'UserID', userId);
+  return row ? rowObject_(sheet, row) : null;
+}
+
+function sanitizeUser_(u) {
+  return {
+    userId: u.UserID,
+    username: u.Username,
+    fullName: u.FullName,
+    role: normalize_(u.Role),
+    studentId: u.StudentID || '',
+    section: u.Section || '',
+    status: normalize_(u.Status || 'active'),
+    mustChangePassword: toBool_(u.MustChangePassword),
+    createdAt: formatDate_(u.CreatedAt),
+    lastLogin: formatDate_(u.LastLogin)
+  };
+}
+
+function requireSession_(sessionToken, allowedRoles) {
+  assertAppReady_();
+  var token = String(sessionToken || '').trim();
+  if (!token) throw new Error('Your session has expired. Please log in again.');
+
+  var sessionHash = hashToken_(token);
+  var cached = getCachedAuth_(sessionHash);
+  if (cached && Number(cached.expiresAt || 0) > Date.now()) {
+    var cachedRole = normalize_(cached.user.Role);
+    if (allowedRoles && allowedRoles.length && allowedRoles.indexOf(cachedRole) === -1) {
+      throw new Error('Your account is not allowed to perform this action.');
+    }
+    return {
+      user: cached.user,
+      session: { ExpiresAt: new Date(cached.expiresAt), LastSeenAt: new Date(cached.lastSeenAt || Date.now()) },
+      sessionHash: sessionHash,
+      sessionRow: 0
+    };
+  }
+
+  var sessionsSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.sessions);
+  var sessionRow = findObjectRow_(sessionsSheet, 'SessionTokenHash', sessionHash);
+  if (!sessionRow) throw new Error('Your session has expired. Please log in again.');
+
+  var session = rowObject_(sessionsSheet, sessionRow);
+  if (normalize_(session.Status) !== 'active') throw new Error('Your session is no longer active. Please log in again.');
+
+  var expiresAt = new Date(session.ExpiresAt).getTime();
+  if (!expiresAt || expiresAt <= Date.now()) {
+    writeObjectRow_(sessionsSheet, sessionRow, { Status: 'expired', LastSeenAt: new Date() });
+    clearAuthCacheByHash_(sessionHash);
+    throw new Error('Your session has expired. Please log in again.');
+  }
+
+  var user = getUserById_(session.UserID);
+  if (!user || normalize_(user.Status) !== 'active') {
+    writeObjectRow_(sessionsSheet, sessionRow, { Status: 'revoked', LastSeenAt: new Date() });
+    clearAuthCacheByHash_(sessionHash);
+    throw new Error('This account is inactive. Contact the administrator.');
+  }
+
+  var role = normalize_(user.Role);
+  if (allowedRoles && allowedRoles.length && allowedRoles.indexOf(role) === -1) {
+    throw new Error('Your account is not allowed to perform this action.');
+  }
+
+  var lastSeenAt = session.LastSeenAt ? new Date(session.LastSeenAt).getTime() : 0;
+  var now = Date.now();
+  if (!lastSeenAt || now - lastSeenAt >= APP.lastSeenWriteMinutes * 60 * 1000) {
+    writeObjectRow_(sessionsSheet, sessionRow, { LastSeenAt: new Date(now), Role: role });
+    lastSeenAt = now;
+  }
+
+  cacheAuth_(sessionHash, user, expiresAt, lastSeenAt || now);
+  return { user: user, session: session, sessionHash: sessionHash, sessionRow: sessionRow };
+}
+
+function cleanupExpiredSessions_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(APP.sheets.sessions);
+  if (!sheet || sheet.getLastRow() < 2) return;
+  var rows = sheetObjects_(sheet);
+  rows.forEach(function(s) {
+    if (normalize_(s.Status) === 'active' && s.ExpiresAt && new Date(s.ExpiresAt).getTime() <= Date.now()) {
+      var row = findObjectRow_(sheet, 'SessionTokenHash', s.SessionTokenHash);
+      if (row) writeObjectRow_(sheet, row, { Status: 'expired' });
+    }
+  });
+}
+
+function revokeUserSessions_(userId) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.sessions);
+  if (!sheet || sheet.getLastRow() < 2) return;
+  sheetObjects_(sheet).forEach(function(s) {
+    if (String(s.UserID) === String(userId) && normalize_(s.Status) === 'active') {
+      var row = findObjectRow_(sheet, 'SessionTokenHash', s.SessionTokenHash);
+      if (row) writeObjectRow_(sheet, row, { Status: 'revoked', LastSeenAt: new Date() });
+      clearAuthCacheByHash_(String(s.SessionTokenHash || ''));
+    }
+  });
+}
+
+function revokeUserSessionsExcept_(userId, keepHash) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.sessions);
+  if (!sheet || sheet.getLastRow() < 2) return;
+  sheetObjects_(sheet).forEach(function(s) {
+    if (String(s.UserID) === String(userId) && String(s.SessionTokenHash) !== String(keepHash) && normalize_(s.Status) === 'active') {
+      var row = findObjectRow_(sheet, 'SessionTokenHash', s.SessionTokenHash);
+      if (row) writeObjectRow_(sheet, row, { Status: 'revoked', LastSeenAt: new Date() });
+      clearAuthCacheByHash_(String(s.SessionTokenHash || ''));
+    }
+  });
+}
+
+function clearUserAuthCaches_(userId) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(APP.sheets.sessions);
+  if (!sheet || sheet.getLastRow() < 2) return;
+  sheetObjects_(sheet).forEach(function(s) {
+    if (String(s.UserID) === String(userId)) {
+      clearAuthCacheByHash_(String(s.SessionTokenHash || ''));
+    }
+  });
+}
+
+function assertAppReady_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('APP_SCHEMA_READY') === 'true') return true;
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var missing = Object.keys(APP.headers).filter(function(name) {
+    return !ss.getSheetByName(name);
+  });
+  if (missing.length) {
+    throw new Error('The app has not been set up. Open the spreadsheet and run setupApp once.');
+  }
+
+  props.setProperty('APP_SCHEMA_READY', 'true');
+  if (!props.getProperty('FORMS_VERSION')) touchVersion_('FORMS_VERSION');
+  if (!props.getProperty('RESPONSES_VERSION')) touchVersion_('RESPONSES_VERSION');
+  if (!props.getProperty('USERS_VERSION')) touchVersion_('USERS_VERSION');
+  return true;
+}
+
+function authCacheKey_(sessionHash) {
+  return 'auth_' + String(sessionHash || '');
+}
+
+function cacheAuth_(sessionHash, user, expiresAt, lastSeenAt) {
+  var remainingSeconds = Math.max(1, Math.floor((Number(expiresAt) - Date.now()) / 1000));
+  var ttl = Math.min(APP.authCacheSeconds, remainingSeconds);
+  var payload = {
+    user: user,
+    expiresAt: Number(expiresAt),
+    lastSeenAt: Number(lastSeenAt || Date.now())
+  };
+  putJsonCache_(authCacheKey_(sessionHash), payload, ttl);
+}
+
+function getCachedAuth_(sessionHash) {
+  return getJsonCache_(authCacheKey_(sessionHash));
+}
+
+function clearAuthCacheByHash_(sessionHash) {
+  if (!sessionHash) return;
+  CacheService.getScriptCache().remove(authCacheKey_(sessionHash));
+}
+
+function getVersion_(name) {
+  return PropertiesService.getScriptProperties().getProperty(name) || '1';
+}
+
+function touchVersion_(name) {
+  var value = String(Date.now()) + '_' + Utilities.getUuid().slice(0, 8);
+  PropertiesService.getScriptProperties().setProperty(name, value);
+  return value;
+}
+
+function getJsonCache_(key) {
+  try {
+    var value = CacheService.getScriptCache().get(String(key));
+    return value ? JSON.parse(value) : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function putJsonCache_(key, value, seconds) {
+  try {
+    var json = JSON.stringify(value);
+    if (json.length > 90000) return false;
+    CacheService.getScriptCache().put(String(key), json, Math.max(1, Number(seconds || 60)));
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+function maybeCleanupExpiredSessions_() {
+  var props = PropertiesService.getScriptProperties();
+  var last = Number(props.getProperty('LAST_SESSION_CLEANUP') || 0);
+  if (Date.now() - last < 6 * 60 * 60 * 1000) return;
+  props.setProperty('LAST_SESSION_CLEANUP', String(Date.now()));
+  cleanupExpiredSessions_();
+}
+
+function hashPassword_(password, salt) {
+  var pepper = PropertiesService.getScriptProperties().getProperty('PASSWORD_PEPPER') || '';
+  var bytes = Utilities.computeHmacSha256Signature(
+    String(password) + '|' + String(salt),
+    pepper,
+    Utilities.Charset.UTF_8
+  );
+  return Utilities.base64EncodeWebSafe(bytes);
+}
+
+function hashToken_(token) {
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(token), Utilities.Charset.UTF_8);
+  return Utilities.base64EncodeWebSafe(bytes);
+}
+
+function makeSessionToken_() {
+  return Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+}
+
+function makeSalt_() {
+  return Utilities.getUuid().replace(/-/g, '');
+}
+
+function validatePassword_(password) {
+  var p = String(password || '');
+  if (p.length < 8) throw new Error('Password must contain at least 8 characters.');
+}
+
+function normalizeUsername_(value) {
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, '');
+}
+
+function normalizeSectionList_(value) {
+  var items = Array.isArray(value) ? value : String(value || '').split(',');
+  var unique = [];
+  items.map(function(v) { return String(v).trim(); }).filter(Boolean).forEach(function(v) {
+    if (unique.map(normalize_).indexOf(normalize_(v)) === -1) unique.push(v);
+  });
+  return unique.join(', ');
+}
+
+function isCorrect_(type, given, expected) {
+  if (expected === undefined || expected === null || expected === '') return false;
+  if (type === 'checkbox') {
+    var a = (Array.isArray(given) ? given : [given]).map(normalize_).filter(Boolean).sort();
+    var b = (Array.isArray(expected) ? expected : [expected]).map(normalize_).filter(Boolean).sort();
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+  return normalize_(given) === normalize_(expected);
+}
+
+function countQuestions_(ss, formId) {
+  return sheetObjects_(ss.getSheetByName(APP.sheets.questions))
+    .filter(function(q) { return String(q.FormID) === String(formId); }).length;
+}
+
+function percentageOf_(row) {
+  var total = Number(row.TotalPoints || 0);
+  if (!total) return Number(row.Percentage || 0);
+  return (Number(row.Score || 0) / total) * 100;
+}
+
+function average_(numbers) {
+  return numbers.length ? numbers.reduce(function(a, b) { return a + Number(b || 0); }, 0) / numbers.length : 0;
+}
+
+function normalizeAccent_(value) {
+  var allowed = ['violet', 'blue', 'green', 'orange', 'pink', 'teal'];
+  var v = String(value || '').toLowerCase();
+  return allowed.indexOf(v) >= 0 ? v : 'violet';
+}
+
+function normalize_(value) {
+  return String(value === undefined || value === null ? '' : value)
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function getSheetHeaders_(sheet) {
+  var key = String(sheet.getSheetId());
+  if (RUNTIME.sheetHeaders[key]) return RUNTIME.sheetHeaders[key].slice();
+  if (sheet.getLastColumn() === 0) return [];
+  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(String);
+  RUNTIME.sheetHeaders[key] = headers;
+  return headers.slice();
+}
+
+function headerMap_(sheet) {
+  var key = String(sheet.getSheetId());
+  if (RUNTIME.headerMaps[key]) return RUNTIME.headerMaps[key];
+  var headers = getSheetHeaders_(sheet);
+  var map = {};
+  headers.forEach(function(h, i) { map[h] = i + 1; });
+  RUNTIME.headerMaps[key] = map;
+  return map;
+}
+
+function sheetObjects_(sheet) {
+  var lastRow = sheet.getLastRow();
+  var lastColumn = sheet.getLastColumn();
+  if (lastRow < 2 || lastColumn < 1) return [];
+  var values = sheet.getRange(1, 1, lastRow, lastColumn).getValues();
+  var headers = values[0].map(String);
+  return values.slice(1)
+    .filter(function(row) { return row.some(function(v) { return v !== ''; }); })
+    .map(function(row) {
+      var obj = {};
+      headers.forEach(function(h, i) { obj[h] = row[i]; });
+      return obj;
+    });
+}
+
+function rowObject_(sheet, rowNumber) {
+  var headers = getSheetHeaders_(sheet);
+  var values = sheet.getRange(rowNumber, 1, 1, headers.length).getValues()[0];
+  var obj = {};
+  headers.forEach(function(h, i) { obj[h] = values[i]; });
+  return obj;
+}
+
+function writeObjectRow_(sheet, rowNumber, object) {
+  var headers = getSheetHeaders_(sheet);
+  if (!headers.length) return;
+  var range = sheet.getRange(rowNumber, 1, 1, headers.length);
+  var row = range.getValues()[0];
+  var changed = false;
+
+  headers.forEach(function(header, index) {
+    if (Object.prototype.hasOwnProperty.call(object, header)) {
+      row[index] = object[header];
+      changed = true;
+    }
+  });
+
+  if (changed) range.setValues([row]);
+}
+
+function appendObject_(sheet, object) {
+  var headers = getSheetHeaders_(sheet);
+  var row = headers.map(function(h) { return object[h] === undefined ? '' : object[h]; });
+  sheet.getRange(sheet.getLastRow() + 1, 1, 1, headers.length).setValues([row]);
+}
+
+function findObjectRow_(sheet, headerName, value) {
+  var map = headerMap_(sheet);
+  var column = map[headerName];
+  var lastRow = sheet.getLastRow();
+  if (!column || lastRow < 2) return 0;
+
+  var match = sheet.getRange(2, column, lastRow - 1, 1)
+    .createTextFinder(String(value))
+    .matchCase(true)
+    .matchEntireCell(true)
+    .findNext();
+  return match ? match.getRow() : 0;
+}
+
+function deleteRowsMatchingHeader_(sheet, headerName, value) {
+  var map = headerMap_(sheet);
+  var column = map[headerName];
+  var lastRow = sheet.getLastRow();
+  if (!column || lastRow < 2) return;
+
+  var values = sheet.getRange(2, column, lastRow - 1, 1).getValues();
+  var rows = [];
+  values.forEach(function(row, index) {
+    if (String(row[0]) === String(value)) rows.push(index + 2);
+  });
+  if (!rows.length) return;
+
+  var groups = [];
+  var start = rows[0];
+  var previous = rows[0];
+  for (var i = 1; i < rows.length; i++) {
+    if (rows[i] === previous + 1) {
+      previous = rows[i];
+    } else {
+      groups.push({ start: start, count: previous - start + 1 });
+      start = rows[i];
+      previous = rows[i];
+    }
+  }
+  groups.push({ start: start, count: previous - start + 1 });
+
+  groups.reverse().forEach(function(group) {
+    sheet.deleteRows(group.start, group.count);
+  });
+}
+
+function makeId_(prefix) {
+  return prefix + Utilities.getUuid().replace(/-/g, '').slice(0, 10).toUpperCase();
+}
+
+function safeJson_(value, fallback) {
+  try { return JSON.parse(String(value)); } catch (e) { return fallback; }
+}
+
+function toBool_(value) {
+  return value === true || String(value).toLowerCase() === 'true';
+}
+
+function formatDate_(value) {
+  if (!value) return '';
+  var tz = Session.getScriptTimeZone() || 'Asia/Manila';
+  return Utilities.formatDate(new Date(value), tz, 'MMM d, yyyy h:mm a');
+}

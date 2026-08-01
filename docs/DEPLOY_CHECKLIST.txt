@@ -1,0 +1,17 @@
+SENSELEARN QUICK DEPLOY CHECKLIST
+
+[ ] Replace Apps Script Code.gs
+[ ] Run setupApp once
+[ ] Deploy Apps Script as Web app
+[ ] Execute as Me
+[ ] Access: Anyone
+[ ] Copy the /exec URL
+[ ] Deploy this folder to Vercel
+[ ] Add APPS_SCRIPT_URL in Vercel Environment Variables
+[ ] Redeploy Vercel production
+[ ] Test Admin login
+[ ] Test Student login
+[ ] Test NEW activity badge
+[ ] Test Download offline
+[ ] Test installed app with internet off
+[ ] Test offline submission and later synchronization
